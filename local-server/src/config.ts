@@ -5,7 +5,7 @@ export interface LocalServerConfig {
   appEnv: string;
   apiVersion: string;
   configVersion: string;
-  llmProvider: 'local_grounded' | 'ollama';
+  llmProvider: 'auto' | 'local_grounded' | 'ollama';
   ollamaBaseUrl: string;
   ollamaModel: string;
   maxOutputTokens: number;
@@ -26,8 +26,13 @@ export function loadConfig(overrides: Partial<LocalServerConfig> = {}): LocalSer
     appEnv: process.env.APP_ENV ?? 'local',
     apiVersion: process.env.API_VERSION ?? 'v1',
     configVersion: process.env.CONFIG_VERSION ?? '2026.12.1',
-    llmProvider: process.env.LLM_PROVIDER === 'ollama' ? 'ollama' : 'local_grounded',
-    ollamaBaseUrl: process.env.OLLAMA_BASE_URL ?? 'http://localhost:11434',
+    llmProvider:
+      process.env.LLM_PROVIDER === 'ollama'
+        ? 'ollama'
+        : process.env.LLM_PROVIDER === 'local_grounded'
+          ? 'local_grounded'
+          : 'auto',
+    ollamaBaseUrl: process.env.OLLAMA_BASE_URL ?? 'http://127.0.0.1:11434',
     ollamaModel: process.env.OLLAMA_MODEL ?? 'llama3.2:3b',
     maxOutputTokens: Number(process.env.MAX_OUTPUT_TOKENS ?? 512),
     maxContextPassages: Number(process.env.MAX_CONTEXT_PASSAGES ?? 5),

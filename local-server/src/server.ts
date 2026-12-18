@@ -329,9 +329,15 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/admin/metrics`) {
+        const ollamaStatus = await runtime.orchestrator.inspectOllamaStatus();
         sendJson(req, res, 200, {
           environment: runtime.config.appEnv,
-          llm_provider: runtime.config.llmProvider,
+          llm_provider: ollamaStatus.active_model
+            ? `ollama:${ollamaStatus.active_model}`
+            : runtime.config.llmProvider === 'ollama'
+              ? 'ollama (offline fallback)'
+              : 'local_grounded',
+          ollama: ollamaStatus,
           config_version: runtime.activeConfigVersion,
           documents_current: runtime.store.listDocuments(false).length,
           documents_total_versions: runtime.store.listDocuments(true).length,

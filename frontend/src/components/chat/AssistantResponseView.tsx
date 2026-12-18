@@ -262,7 +262,7 @@ export function AssistantResponseView({
 
       {(() => {
         const citations =
-          response.citations && response.citations.length > 0
+          Array.isArray(response.citations)
             ? response.citations
             : response.decision === 'refuse'
               ? []

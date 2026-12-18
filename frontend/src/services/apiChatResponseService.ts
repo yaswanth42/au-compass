@@ -145,36 +145,45 @@ function checkClientGuardrail(query: string): AssistantResponsePayload | null {
   return null;
 }
 
+const SPECIFIC_TOPIC_RE =
+  /\b(savings?|current|salary|nri|nre|nro|credit\s*card|debit\s*card|zenith|lit|vetta|altura|ixigo|fixed\s*deposit|recurring\s*deposit|fd|rd|loan|emi|kyc|vkyc|pan|aadhaar|ovd|upi|neft|rtgs|imps|nach|fastag|locker|holiday|saturday|branch|atm|customer\s*care|helpline|complaint|grievance|charge|charges|fee|fees|tariff|schedule|mitc|kfs|dicgc|interest|balance|amb|aqb|limit|limits|pin)\b/i;
+
 const GREETING_PAT =
-  /^(?:hi+|hello+|hey+|hii+|namaste|namaskar|hola|good\s+(?:morning|afternoon|evening)|how\s+are\s+you)[!.,\s]*$/i;
+  /^(?:hi+|hello+|hey+|hii+|namaste|namaskar|hola|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|hi\s+there|hello\s+there)[!.,?\s]*$/i;
 const COURTESY_PAT =
-  /^(?:thanks?|thank\s+you|thx|dhanyawad|shukriya|ok(?:ay)?|bye+|goodbye)[!.,\s]*$/i;
+  /^(?:thanks?|thank\s+you(?:\s+so\s+much)?|thx|dhanyawad|shukriya|ok(?:ay)?|got\s+it|alright|cool|nice|great|awesome|fine|understood|bye+|goodbye)[!.,?\s]*$/i;
+const CAPABILITY_PAT =
+  /\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|how\s+do\s+you\s+work|can\s+you\s+help\s+me|i\s+need\s+help|tell\s+me\s+about\s+au\s+bank|tell\s+me\s+about\s+yourself)\b/i;
 
 function resolveChallengeScenarioFallback(
   query: string,
 ): AssistantResponsePayload | null {
   const trimmed = query.trim();
-  if (GREETING_PAT.test(trimmed) || COURTESY_PAT.test(trimmed)) {
+  if (
+    GREETING_PAT.test(trimmed) ||
+    COURTESY_PAT.test(trimmed) ||
+    (!SPECIFIC_TOPIC_RE.test(trimmed) && CAPABILITY_PAT.test(trimmed))
+  ) {
     const isThanks = COURTESY_PAT.test(trimmed);
     return {
       category: 'Welcome & Assistance',
-      verificationLabel: 'Conversational Assistant Ready',
+      verificationLabel: 'AU Compass Chat',
       verificationNote:
-        'Answers only from approved AU Small Finance Bank public pages — never share OTPs, PINs, or account numbers.',
+        'Public assistant for AU Bank info — never share OTPs, PINs, or account numbers.',
       decision: 'answer',
       blocks: [
         {
           type: 'paragraph',
           text: isThanks
-            ? "You're welcome! Let me know if you have any other questions about AU Small Finance Bank accounts, cards, deposits, loans, or service charges."
-            : 'Hello! I am AU Compass, your assistant for official AU Small Finance Bank public information. Ask me about savings or current accounts, KYC documents, credit/debit cards, fixed deposits, loans, or the latest Schedule of Charges.',
+            ? "You're welcome! Whenever you have a question about AU Bank accounts, cards, deposits, loans, or charges, just ask."
+            : "Hi there! I'm AU Compass — I explain AU Small Finance Bank accounts, KYC documents, credit/debit cards, FDs, loans, and charges in plain language. Ask me any banking question to get started.",
         },
       ],
       citations: [],
       followUpQuestions: [
         'What documents are required to open an AU savings account?',
         'Compare AU Zenith+ and AU LIT credit cards',
-        'Where can I find the latest Schedule of Charges?',
+        'What are the online NEFT and RTGS transfer fees?',
       ],
     };
   }

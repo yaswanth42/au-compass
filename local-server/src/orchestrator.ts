@@ -7,7 +7,7 @@ import {
   validateOutputSafety,
 } from './guardrails.js';
 import { detectLanguage, normalizeForRetrieval } from './language.js';
-import { HybridRetriever, queryStructuredFacts, type RetrievalHit } from './retriever.js';
+import { HybridRetriever, queryStructuredFacts, tokenize, type RetrievalHit } from './retriever.js';
 import type { LocalKnowledgeAndSessionStore, SessionState } from './store.js';
 import { estimateInteractionCostUsd, type MetricsCollector } from './telemetry.js';
 import type {
@@ -22,14 +22,66 @@ import type {
 } from './types.js';
 
 const FOLLOW_UP_PRONOUNS = /\b(it|its|that|this|those|them|same|iska|iski|iske|uska|uski|uske|isme)\b/i;
+const SPECIFIC_BANKING_TOPIC_RE =
+  /\b(savings?|current|salary|nri|nre|nro|credit\s*card|debit\s*card|zenith|lit|vetta|altura|ixigo|fixed\s*deposit|recurring\s*deposit|fd|rd|loan|emi|kyc|vkyc|pan|aadhaar|ovd|upi|neft|rtgs|imps|nach|fastag|locker|holiday|saturday|branch|atm|customer\s*care|helpline|complaint|grievance|charge|charges|fee|fees|tariff|schedule|mitc|kfs|dicgc|interest|balance|amb|aqb|limit|limits|pin|khata|bachat|byaj|shulk|karz|dastavez)\b/i;
 const GREETING_PAT =
-  /^(?:hi+|hello+|hey+|hii+|namaste|namaskar|hola|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|kya\s+haal|kaise\s+ho)[!.,\s]*$/i;
+  /^(?:hi+|hello+|hey+|hii+|namaste|namaskar|hola|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|kya\s+haal|kaise\s+ho|whats\s*up|what'?s\s+up|hi\s+there|hello\s+there)[!.,?\s]*$/i;
 const COURTESY_PAT =
-  /^(?:thanks?|thank\s+you|thx|dhanyawad|shukriya|ok(?:ay)?|got\s+it|bye+|goodbye)[!.,\s]*$/i;
+  /^(?:thanks?|thank\s+you(?:\s+so\s+much)?|thx|dhanyawad|shukriya|ok(?:ay)?|got\s+it|alright|cool|nice|great|awesome|fine|understood|bye+|goodbye|theek\s+hai|accha|samajh\s+gaya)[!.,?\s]*$/i;
+const CAPABILITY_OR_VAGUE_CHAT_RE =
+  /\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|how\s+do\s+you\s+work|introduce\s+yourself|how\s+can\s+you\s+help|tell\s+me\s+about\s+yourself|what\s+is\s+au\s+compass|can\s+you\s+help\s+me|i\s+need\s+help|need\s+some\s+help|tell\s+me\s+about\s+au\s+bank)\b/i;
+const WANTS_SOURCE_LINKS_RE =
+  /\b(link|links|url|website|page|source|sources|official\s+site|where\s+can\s+i\s+find|kahan\s+dekhein|schedule\s+of\s+charges)\b/i;
 const OUT_OF_SCOPE_PATTERNS = [
   /\b(weather|forecast|cricket|ipl|movie|recipe|bitcoin|stock\s+tip|crypto|horoscope)\b/i,
   /\b(hdfc|icici|sbi|axis\s+bank|kotak)\s+(rate|charges|account|card)\b/i,
 ];
+
+function classifyConversationalTurn(
+  rawQuery: string,
+): 'greeting' | 'courtesy' | 'capability' | null {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return 'greeting';
+  if (GREETING_PAT.test(trimmed)) return 'greeting';
+  if (COURTESY_PAT.test(trimmed)) return 'courtesy';
+  if (!SPECIFIC_BANKING_TOPIC_RE.test(trimmed) && CAPABILITY_OR_VAGUE_CHAT_RE.test(trimmed)) {
+    return 'capability';
+  }
+  return null;
+}
+
+function buildConversationalReply(
+  kind: 'greeting' | 'courtesy' | 'capability',
+  lang: SupportedLanguage,
+): string {
+  if (kind === 'courtesy') {
+    if (lang === 'HI') {
+      return 'आपका स्वागत है! अगर आपको खातों, कार्ड, FD, लोन या शुल्क से जुड़ा कोई भी सवाल पूछना हो तो बताएं।';
+    }
+    if (lang === 'Hinglish') {
+      return 'Bilkul! Agar aapko accounts, cards, FD, loans ya charges ke baare me kuch aur poochhna ho to bas bataiye.';
+    }
+    return "You're welcome! Whenever you have a question about AU Bank accounts, cards, deposits, loans, or charges, just ask.";
+  }
+
+  if (kind === 'capability') {
+    if (lang === 'HI') {
+      return 'मैं AU Compass हूँ — AU Small Finance Bank की सार्वजनिक उत्पाद व सेवा जानकारी को सरल भाषा में समझाने वाला सहायक। आप मुझसे बचत/चालू खाते, KYC दस्तावेज़, क्रेडिट/डेबिट कार्ड, FD/RD, लोन, UPI/NEFT/RTGS सीमा या कस्टमर केयर के बारे में पूछ सकते हैं। कृपया यहाँ OTP, PIN या खाता संख्या न साझा करें।';
+    }
+    if (lang === 'Hinglish') {
+      return 'Main AU Compass hoon — AU Small Finance Bank ke accounts, KYC documents, credit/debit cards, FD/RD, loans, UPI/NEFT/RTGS aur service charges ko simple bhasha me samjhane ke liye. Aap kisi bhi product ya rule ke baare me seedha pooch sakte hain!';
+    }
+    return "I'm AU Compass, your assistant for understanding AU Small Finance Bank products and rules in plain language. Ask me anything about savings or current accounts, KYC documents, credit/debit cards, FDs, loans, UPI/NEFT/RTGS transfers, or support—and I'll give you a direct answer and only attach official source links when relevant.";
+  }
+
+  if (lang === 'HI') {
+    return 'नमस्ते! बताइए, आज मैं आपकी AU Small Finance Bank के किस उत्पाद या सेवा को समझने में मदद करूँ?';
+  }
+  if (lang === 'Hinglish') {
+    return 'Namaste! Bataiye, aaj main AU Bank ke kis account, card, loan ya service ke baare me aapki madad karoon?';
+  }
+  return 'Hi there! What would you like to know about AU Small Finance Bank accounts, cards, deposits, loans, or fees today?';
+}
 const COMPARISON_PAT = /\b(compare|difference|versus|vs|between|tulna|suitable\s+for\s+me)\b/i;
 const FACT_PAT =
   /\b(fee|fees|charge|charges|tariff|minimum|limit|limits|rate|penalty|documents|kyc|required|shulk|kitna)\b/i;
@@ -126,6 +178,78 @@ const TERM_GLOSSARY: Array<{ pattern: RegExp; term: string; meaning: string }> =
     meaning: 'NRE holds foreign earnings (tax-free in India, freely transferable abroad); NRO manages Indian income like rent.',
   },
 ];
+
+function pickMostRelevantSentences(
+  query: string,
+  hits: RetrievalHit[],
+  facts: StructuredFact[],
+  lang: SupportedLanguage,
+  maxLeadSentences = 2,
+): { leadSentences: string[]; supportingBullets: string[]; usedSentences: Set<string> } {
+  const queryTokens = new Set(tokenize(query));
+  const usedSentences = new Set<string>();
+
+  const candidates: Array<{ sentence: string; score: number; docRank: number }> = [];
+  hits.slice(0, 3).forEach((hit, docIdx) => {
+    const cleaned = cleanDocumentSummaryText(hit.document.clean_text, lang);
+    const sentences = cleaned
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 20);
+    sentences.forEach((sentence, sIdx) => {
+      const sToks = tokenize(sentence);
+      let overlap = 0;
+      for (const tok of sToks) {
+        if (queryTokens.has(tok)) overlap += 1;
+      }
+      const overlapRatio = queryTokens.size > 0 ? overlap / queryTokens.size : 0;
+      const docBoost = Math.max(0, 0.25 - docIdx * 0.08);
+      const leadBoost = sIdx === 0 ? 0.06 : 0;
+      candidates.push({
+        sentence,
+        score: overlapRatio + docBoost + leadBoost + (overlap > 0 ? 0.2 : 0),
+        docRank: docIdx,
+      });
+    });
+  });
+
+  candidates.sort((a, b) => b.score - a.score || a.docRank - b.docRank);
+
+  const leadSentences: string[] = [];
+  for (const item of candidates) {
+    const norm = item.sentence.toLowerCase();
+    if (usedSentences.has(norm)) continue;
+    usedSentences.add(norm);
+    leadSentences.push(item.sentence);
+    if (leadSentences.length >= maxLeadSentences) break;
+  }
+
+  // Add concise direct fact value into lead only if query explicitly targets numbers/docs/hours and fact isn't already stated
+  if (facts.length > 0 && leadSentences.length > 0) {
+    const topFact = facts[0];
+    const combinedLeadLower = leadSentences.join(' ').toLowerCase();
+    const factSnippet = topFact.metric_value;
+    if (
+      factSnippet.length <= 120 &&
+      !combinedLeadLower.includes(factSnippet.slice(0, 24).toLowerCase()) &&
+      tokenize(`${topFact.metric_name} ${factSnippet}`).some((t) => queryTokens.has(t))
+    ) {
+      leadSentences[0] = `${leadSentences[0]} (${topFact.metric_name}: ${factSnippet}.)`;
+    }
+  }
+
+  const supportingBullets: string[] = [];
+  for (const item of candidates) {
+    if (item.score <= 0.15) continue;
+    const norm = item.sentence.toLowerCase();
+    if (usedSentences.has(norm)) continue;
+    usedSentences.add(norm);
+    supportingBullets.push(item.sentence);
+    if (supportingBullets.length >= 3) break;
+  }
+
+  return { leadSentences, supportingBullets, usedSentences };
+}
 
 function formatReadableDate(isoDate: string): string {
   const parsed = Date.parse(`${isoDate}T00:00:00Z`);
@@ -236,10 +360,20 @@ function defaultFollowUps(lang: SupportedLanguage, category: string): string[] {
   ];
 }
 
+export interface OllamaDiagnostics {
+  configured_mode: 'auto' | 'ollama' | 'local_grounded';
+  ollama_base_url: string;
+  ollama_reachable: boolean;
+  installed_models: string[];
+  active_model: string | null;
+  setup_hint: string | null;
+}
+
 export class LocalCompassOrchestrator {
   private readonly retriever = new HybridRetriever();
   private readonly rateLimiter: SlidingWindowRateLimiter;
   private readonly cache = new Map<string, ChatResponse>();
+  private cachedOllamaCheck: { checkedAt: number; status: OllamaDiagnostics } | null = null;
 
   constructor(
     private readonly config: LocalServerConfig,
@@ -255,26 +389,86 @@ export class LocalCompassOrchestrator {
     this.cache.clear();
   }
 
+  async inspectOllamaStatus(forceRefresh = false): Promise<OllamaDiagnostics> {
+    const now = Date.now();
+    if (!forceRefresh && this.cachedOllamaCheck && now - this.cachedOllamaCheck.checkedAt < 20_000) {
+      return this.cachedOllamaCheck.status;
+    }
+
+    const base = this.config.ollamaBaseUrl.replace(/\/$/, '');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1500);
+    try {
+      const resp = await fetch(`${base}/api/tags`, { signal: controller.signal });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const data = (await resp.json()) as { models?: Array<{ name: string }> };
+      const installed = (data.models ?? []).map((m) => m.name).filter(Boolean);
+      const preferred = installed.includes(this.config.ollamaModel)
+        ? this.config.ollamaModel
+        : installed.find((m) => /llama|qwen|mistral|gemma|phi/i.test(m)) ?? installed[0] ?? null;
+
+      const status: OllamaDiagnostics = {
+        configured_mode: this.config.llmProvider,
+        ollama_base_url: base,
+        ollama_reachable: true,
+        installed_models: installed,
+        active_model: preferred,
+        setup_hint:
+          installed.length === 0
+            ? `Ollama is running but has no models installed. Run: ollama pull ${this.config.ollamaModel}`
+            : null,
+      };
+      this.cachedOllamaCheck = { checkedAt: now, status };
+      return status;
+    } catch {
+      const status: OllamaDiagnostics = {
+        configured_mode: this.config.llmProvider,
+        ollama_base_url: base,
+        ollama_reachable: false,
+        installed_models: [],
+        active_model: null,
+        setup_hint: `Ollama is not running at ${base}. Start Ollama and run: ollama pull ${this.config.ollamaModel} (using grounded synthesis fallback automatically).`,
+      };
+      this.cachedOllamaCheck = { checkedAt: now, status };
+      return status;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async tryGenerateWithOllama(
     query: string,
     language: SupportedLanguage,
     hits: RetrievalHit[],
     facts: StructuredFact[],
-  ): Promise<string | null> {
-    if (this.config.llmProvider !== 'ollama') return null;
+    session: SessionState,
+  ): Promise<{ text: string; model: string } | null> {
+    if (this.config.llmProvider === 'local_grounded') return null;
+
+    const diag = await this.inspectOllamaStatus();
+    if (!diag.ollama_reachable || !diag.active_model) {
+      return null;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25_000);
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 6000);
       const evidence = hits
         .slice(0, 3)
         .map(
           (h, i) =>
-            `[DOC ${i + 1}] ${h.document.title} (${h.document.canonical_url}, effective ${h.document.effective_date}): ${h.document.clean_text.slice(0, 900)}`,
+            `[DOC ${i + 1}] ${h.document.title} (updated ${h.document.effective_date}): ${cleanDocumentSummaryText(h.document.clean_text, language).slice(0, 1200)}`,
         )
-        .join('\n');
+        .join('\n\n');
       const factLines = facts
-        .slice(0, 4)
-        .map((f) => `- ${f.product_name} | ${f.metric_name}: ${f.metric_value} (${f.effective_date})`)
+        .slice(0, 5)
+        .map((f) => `- ${f.product_name} | ${f.metric_name}: ${f.metric_value} (effective ${f.effective_date})`)
+        .join('\n');
+      const historyTurns = session.turns
+        .slice(-2)
+        .map((t) => `User previously asked about ${t.category}: ${t.query}`)
         .join('\n');
 
       const resp = await fetch(`${this.config.ollamaBaseUrl.replace(/\/$/, '')}/api/chat`, {
@@ -282,27 +476,33 @@ export class LocalCompassOrchestrator {
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          model: this.config.ollamaModel,
+          model: diag.active_model,
           stream: false,
-          options: { num_predict: this.config.maxOutputTokens, temperature: 0.1 },
+          options: { num_predict: this.config.maxOutputTokens, temperature: 0.2 },
           messages: [
             {
               role: 'system',
-              content: `You are AU Compass for AU Small Finance Bank. Answer ONLY from the provided evidence and facts in ${language}. Never invent fees, rates, or perform transactions.`,
+              content:
+                `You are AU Compass, a friendly ChatGPT-style assistant for AU Small Finance Bank public information. ` +
+                `Answer the user's SPECIFIC question directly in ${language} in 2-5 concise, easy-to-understand sentences or short bullet points. ` +
+                `Explain any banking acronym (AMB, OVD, vKYC, MITC, KFS, DICGC) simply. ` +
+                `Use ONLY the provided Evidence and Facts — never invent rupee fees, interest rates, or perform account transactions.`,
             },
             {
               role: 'user',
-              content: `Question: ${query}\n\nEvidence:\n${evidence}\n\nFacts:\n${factLines || 'None'}`,
+              content: `${historyTurns ? `Recent context:\n${historyTurns}\n\n` : ''}Question: ${query}\n\nEvidence:\n${evidence}\n\nVerified Facts:\n${factLines || 'None'}`,
             },
           ],
         }),
       });
-      clearTimeout(timeout);
       if (!resp.ok) return null;
       const data = (await resp.json()) as { message?: { content?: string } };
-      return data.message?.content?.trim() || null;
+      const text = data.message?.content?.trim();
+      return text ? { text, model: diag.active_model } : null;
     } catch {
       return null;
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -453,8 +653,8 @@ export class LocalCompassOrchestrator {
     }
 
     const trimmedRaw = guard.redactedQuery.trim();
-    if (GREETING_PAT.test(trimmedRaw) || COURTESY_PAT.test(trimmedRaw)) {
-      const isThanks = COURTESY_PAT.test(trimmedRaw);
+    const convKind = classifyConversationalTurn(trimmedRaw);
+    if (convKind) {
       const latencyMs = Number((performance.now() - startMs).toFixed(2));
       const costUsd = estimateInteractionCostUsd(this.config.llmProvider, 0, 0, false);
       this.metrics.record({
@@ -466,18 +666,6 @@ export class LocalCompassOrchestrator {
         outputTokens: 0,
       });
 
-      const greetingText = isThanks
-        ? responseLang === 'HI'
-          ? 'आपका स्वागत है! यदि आपको AU Small Finance Bank के खातों, कार्ड, ऋण या सेवा शुल्क से जुड़ा कोई और प्रश्न पूछना हो तो बताएं।'
-          : responseLang === 'Hinglish'
-            ? 'Aapka swagat hai! Agar AU Bank accounts, cards, loans ya service charges ke baare me koi aur sawaal ho to poochhein.'
-            : "You're welcome! Let me know if you have any other questions about AU Small Finance Bank accounts, cards, deposits, loans, or service charges."
-        : responseLang === 'HI'
-          ? 'नमस्ते! मैं AU Compass हूँ — AU Small Finance Bank की आधिकारिक सार्वजनिक जानकारी खोजने में आपकी मदद के लिए। आप बचत खाते, KYC दस्तावेज़, क्रेडिट/डेबिट कार्ड, FD, लोन या सेवा शुल्क के बारे में पूछ सकते हैं।'
-          : responseLang === 'Hinglish'
-            ? 'Namaste! Main AU Compass hoon — AU Small Finance Bank ki official public jaankari dhoondhne me aapki madad ke liye. Aap savings account, KYC documents, cards, FD, loans ya service charges ke baare me pooch sakte hain.'
-            : 'Hello! I am AU Compass, your assistant for official AU Small Finance Bank public information. Ask me about savings or current accounts, KYC documents, credit/debit cards, fixed deposits, loans, or the latest Schedule of Charges.';
-
       return {
         api_version: this.config.apiVersion,
         conversation_id: conversationId,
@@ -486,15 +674,15 @@ export class LocalCompassOrchestrator {
         detected_language: detectedLang,
         response_language: responseLang,
         category: 'Welcome & Assistance',
-        verification_label: 'Conversational Assistant Ready',
+        verification_label: 'AU Compass Chat',
         verification_note:
-          'Answers only from approved AU Small Finance Bank public pages — never share OTPs, PINs, or account numbers.',
-        blocks: [{ type: 'paragraph', text: greetingText }],
+          'Public assistant for AU Bank info — never share OTPs, PINs, or account numbers.',
+        blocks: [{ type: 'paragraph', text: buildConversationalReply(convKind, responseLang) }],
         citations: [],
         follow_up_questions: [
           'What documents are required to open an AU savings account?',
           'Compare AU Zenith+ and AU LIT credit cards',
-          'Where can I find the latest Schedule of Charges?',
+          'What are the online NEFT and RTGS transfer fees?',
         ],
         verification: {
           grounded: true,
@@ -707,22 +895,24 @@ export class LocalCompassOrchestrator {
         blocks: [
           {
             type: 'paragraph',
-            text: "I could not find a reliable answer to that question in the currently indexed approved AU Bank pages. To avoid guessing rates, fees, or policy details, please verify directly on AU Bank's official website or contact Customer Care.",
+            text: "I couldn't find a specific verified answer for that in the indexed AU Bank pages yet. Try asking clearly about a product (for example, AU savings account KYC, FD premature withdrawal, credit cards, loans, or NEFT/RTGS fees), or reach AU Bank Customer Care at 1800 1200 1200.",
           },
         ],
-        citations: [
-          {
-            doc_id: 'au-contact-support-v1',
-            title: 'AU Bank — Contact Us & Customer Support',
-            url: 'https://www.au.bank.in/contact-us',
-            category: 'FAQs & support',
-            effective_date: '2026-01-01',
-            version: 1,
-            status: 'CURRENT',
-            snippet: 'Official AU Bank support portal for unindexed or account-specific questions.',
-            relevance_score: 0.5,
-          },
-        ],
+        citations: WANTS_SOURCE_LINKS_RE.test(guard.redactedQuery)
+          ? [
+              {
+                doc_id: 'au-contact-support-v1',
+                title: 'AU Bank — Contact Us & Customer Support',
+                url: 'https://www.au.bank.in/contact-us',
+                category: 'FAQs & support',
+                effective_date: '2026-01-01',
+                version: 1,
+                status: 'CURRENT',
+                snippet: 'Official AU Bank support portal for unindexed or account-specific questions.',
+                relevance_score: 0.5,
+              },
+            ]
+          : [],
         follow_up_questions: defaultFollowUps(responseLang, ''),
         verification: {
           grounded: true,
@@ -741,17 +931,23 @@ export class LocalCompassOrchestrator {
 
     const topDoc = hits[0].document;
     const preCheck = this.verifyGrounding('', hits, facts, []);
-    const ollamaText = await this.tryGenerateWithOllama(
+    const ollamaResult = await this.tryGenerateWithOllama(
       guard.redactedQuery,
       responseLang,
       hits,
       facts,
+      session,
     );
-    const activeProvider = ollamaText ? 'ollama' : this.config.llmProvider;
+    const ollamaText = ollamaResult?.text ?? null;
+    const activeProvider = ollamaResult ? `ollama:${ollamaResult.model}` : 'local_grounded';
 
-    const usedSentences = new Set<string>();
-    const topCleanText = cleanDocumentSummaryText(topDoc.clean_text, responseLang);
-    const leadSentences = pickCleanSentences(topCleanText, 2, usedSentences);
+    const { leadSentences, supportingBullets } = pickMostRelevantSentences(
+      plan.resolvedQuery,
+      hits,
+      facts,
+      responseLang,
+      2,
+    );
     const directLead =
       leadSentences.join(' ') || cleanDocumentSummaryText(hits[0].matchedSnippet, responseLang);
 
@@ -764,15 +960,7 @@ export class LocalCompassOrchestrator {
       },
     ];
 
-    const keyTakeaways: string[] = [];
-    for (const h of hits.slice(0, 3)) {
-      const cleaned = cleanDocumentSummaryText(h.document.clean_text, responseLang);
-      for (const sentence of pickCleanSentences(cleaned, 2, usedSentences)) {
-        keyTakeaways.push(sentence);
-        if (keyTakeaways.length >= 3) break;
-      }
-      if (keyTakeaways.length >= 3) break;
-    }
+    const keyTakeaways = supportingBullets;
 
     if (!ollamaText && keyTakeaways.length > 0) {
       blocks.push({

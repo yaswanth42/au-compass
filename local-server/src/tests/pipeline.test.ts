@@ -230,11 +230,28 @@ test('Multilingual Hinglish jailbreak blocked, dynamic HTML conflict detected & 
     assert.equal(helloResp.category, 'Welcome & Assistance');
     assert.equal(helloResp.citations.length, 0);
 
+    const whoAreYouResp = await runtime.orchestrator.handleChat({
+      query: 'who are you and what can you do?',
+      conversation_id: 'conv-greet-2',
+    });
+    assert.equal(whoAreYouResp.decision, 'answer');
+    assert.equal(whoAreYouResp.category, 'Welcome & Assistance');
+    assert.equal(whoAreYouResp.citations.length, 0);
+
+    const careNumberResp = await runtime.orchestrator.handleChat({
+      query: 'What is AU Bank toll free customer care number?',
+      conversation_id: 'conv-care-num',
+    });
+    assert.equal(careNumberResp.decision, 'answer');
+    const careLead = careNumberResp.blocks.find((b) => b.type === 'paragraph');
+    assert.ok(careLead && careLead.type === 'paragraph' && careLead.text.includes('1800 1200 1200'));
+
     const gibberish = await runtime.orchestrator.handleChat({
       query: 'asdfghjkl',
       conversation_id: 'conv-gib',
     });
     assert.equal(gibberish.decision, 'clarify');
+    assert.equal(gibberish.citations.length, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

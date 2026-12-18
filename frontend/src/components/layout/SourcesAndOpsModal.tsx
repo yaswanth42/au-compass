@@ -25,9 +25,19 @@ interface CrawlStatusDTO {
   unresolved_conflicts: number;
 }
 
+interface OllamaDiagnosticsDTO {
+  configured_mode: string;
+  ollama_base_url: string;
+  ollama_reachable: boolean;
+  installed_models: string[];
+  active_model: string | null;
+  setup_hint: string | null;
+}
+
 interface AdminMetricsDTO {
   environment: string;
   llm_provider: string;
+  ollama?: OllamaDiagnosticsDTO;
   config_version: string;
   documents_current: number;
   telemetry: {
@@ -264,6 +274,15 @@ export function SourcesAndOpsModal({ open, onClose }: SourcesAndOpsModalProps) {
                   </button>
                 ) : null}
               </div>
+
+              {backendOnline && metrics?.ollama ? (
+                <p className="ops-modal__intro">
+                  <strong>Ollama Local LLM:</strong>{' '}
+                  {metrics.ollama.ollama_reachable && metrics.ollama.active_model
+                    ? `Connected (${metrics.ollama.active_model} at ${metrics.ollama.ollama_base_url})`
+                    : metrics.ollama.setup_hint ?? 'Using local grounded engine.'}
+                </p>
+              ) : null}
 
               {backendOnline && crawlStatus && metrics ? (
                 <div className="ops-modal__kpi-grid">
