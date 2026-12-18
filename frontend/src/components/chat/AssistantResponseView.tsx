@@ -153,6 +153,15 @@ export function AssistantResponseView({
           />
           <span className="assistant-card__name">AU Compass</span>
           <span className="assistant-card__category">{response.category}</span>
+          {response.citations && response.citations.length > 0 ? (
+            <span className="assistant-card__updated-tag">
+              Updated{' '}
+              {new Date(`${response.citations[0].effectiveDate}T00:00:00Z`).toLocaleDateString(
+                'en-US',
+                { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' },
+              )}
+            </span>
+          ) : null}
         </div>
 
         <span className="assistant-card__time">{createdAt}</span>
@@ -311,12 +320,7 @@ export function AssistantResponseView({
           className="assistant-card__verification-icon"
           aria-hidden="true"
         />
-        <span>
-          {response.verificationNote}
-          {typeof response.latencyMs === 'number'
-            ? ` · Latency: ${response.latencyMs}ms · Est. cost: $${(response.estimatedCostUsd ?? 0).toFixed(6)}`
-            : ''}
-        </span>
+        <span>{response.verificationNote}</span>
       </div>
 
       <div className="assistant-card__actions">

@@ -30,6 +30,38 @@ type VoiceStatus =
   | 'unsupported'
   | 'denied';
 
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+  confidence?: number;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: ArrayLike<SpeechRecognitionResultLike>;
+}
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onstart: (() => void) | null;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort?: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionInstance;
+
 export interface ChatComposerProps {
   isGenerating: boolean;
   selectedLanguage?: SupportedLanguage;
@@ -65,8 +97,10 @@ export function ChatComposer({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const mediaStreamRef = useRef<MediaStream | null>(null);
-  const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const voiceBaseQueryRef = useRef<string>('');
+  const finalTranscriptRef = useRef<string>('');
+  const processedResultIdxRef = useRef<number>(0);
 
   const isEmpty = query.trim().length === 0;
   const canSubmit = !isEmpty && !isGenerating;
@@ -96,24 +130,29 @@ export function ChatComposer({
 
   useEffect(() => {
     return () => {
-      if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort?.();
+        } catch {
+          // Ignore cleanup errors
+        }
+        recognitionRef.current = null;
       }
     };
   }, []);
 
-  const stopMediaStream = () => {
+  const stopVoiceSession = (abort = false) => {
     if (recognitionRef.current) {
       try {
-        recognitionRef.current.stop();
+        if (abort && recognitionRef.current.abort) {
+          recognitionRef.current.abort();
+        } else {
+          recognitionRef.current.stop();
+        }
       } catch {
         // Ignore stop errors if recognition already ended
       }
       recognitionRef.current = null;
-    }
-    if (mediaStreamRef.current) {
-      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
-      mediaStreamRef.current = null;
     }
   };
 
@@ -138,71 +177,114 @@ export function ChatComposer({
     setAttachments((prev) => prev.filter((item) => item.id !== id));
   };
 
-  const handleVoiceToggle = async () => {
+  const handleVoiceToggle = () => {
     if (isGenerating) {
       return;
     }
 
     if (voiceStatus === 'recording' || voiceStatus === 'requesting') {
-      stopMediaStream();
+      stopVoiceSession(false);
       setVoiceStatus('idle');
       return;
     }
 
-    if (
-      typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== 'function'
-    ) {
+    const speechWindow = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionCtor;
+      webkitSpeechRecognition?: SpeechRecognitionCtor;
+    };
+    const SpeechCtor =
+      speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
+
+    if (!SpeechCtor) {
       setVoiceStatus('unsupported');
       return;
     }
 
+    setValidationNotice(null);
     setVoiceStatus('requesting');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-      setVoiceStatus('recording');
 
-      const speechWindow = window as unknown as {
-        SpeechRecognition?: new () => {
-          lang: string;
-          interimResults: boolean;
-          onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-          onend: (() => void) | null;
-          start: () => void;
-          stop: () => void;
-        };
-        webkitSpeechRecognition?: new () => {
-          lang: string;
-          interimResults: boolean;
-          onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-          onend: (() => void) | null;
-          start: () => void;
-          stop: () => void;
-        };
+    voiceBaseQueryRef.current = query.trim();
+    finalTranscriptRef.current = '';
+    processedResultIdxRef.current = 0;
+
+    try {
+      const recognition = new SpeechCtor();
+      recognition.lang = selectedLanguage === 'HI' ? 'hi-IN' : 'en-IN';
+      recognition.continuous = false;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+
+      recognition.onstart = () => {
+        setVoiceStatus('recording');
       };
-      const SpeechCtor =
-        speechWindow.SpeechRecognition ?? speechWindow.webkitSpeechRecognition;
-      if (SpeechCtor) {
-        const recognition = new SpeechCtor();
-        recognition.lang = selectedLanguage === 'HI' ? 'hi-IN' : 'en-IN';
-        recognition.interimResults = false;
-        recognition.onresult = (event) => {
-          const transcript = event.results?.[0]?.[0]?.transcript?.trim();
-          if (transcript) {
-            setQuery((prev) => (prev ? `${prev} ${transcript}` : transcript));
+
+      recognition.onresult = (event) => {
+        let interimText = '';
+        const startIdx = Math.max(event.resultIndex ?? 0, processedResultIdxRef.current);
+
+        for (let i = startIdx; i < event.results.length; i += 1) {
+          const result = event.results[i];
+          const text = result?.[0]?.transcript?.replace(/\s+/g, ' ').trim();
+          if (!text) continue;
+
+          if (result.isFinal) {
+            // Prevent Chrome/Android duplicate phrase append
+            const currentFinal = finalTranscriptRef.current;
+            if (
+              !currentFinal ||
+              currentFinal.toLowerCase() !== text.toLowerCase() &&
+                !currentFinal.toLowerCase().endsWith(` ${text.toLowerCase()}`)
+            ) {
+              finalTranscriptRef.current = currentFinal
+                ? `${currentFinal} ${text}`
+                : text;
+            }
+            processedResultIdxRef.current = i + 1;
+          } else {
+            interimText = interimText ? `${interimText} ${text}` : text;
           }
-        };
-        recognition.onend = () => {
-          stopMediaStream();
+        }
+
+        const composed = [
+          voiceBaseQueryRef.current,
+          finalTranscriptRef.current,
+          interimText,
+        ]
+          .filter(Boolean)
+          .join(' ');
+        setQuery(composed);
+      };
+
+      recognition.onerror = (event) => {
+        recognitionRef.current = null;
+        if (event?.error === 'not-allowed' || event?.error === 'service-not-allowed') {
+          setVoiceStatus('denied');
+        } else if (event?.error === 'no-speech') {
           setVoiceStatus('idle');
-        };
-        recognitionRef.current = recognition;
-        recognition.start();
-      }
+          setValidationNotice('No speech was detected. Tap Voice and speak clearly near your mic.');
+        } else if (event?.error && event.error !== 'aborted') {
+          setVoiceStatus('idle');
+          setValidationNotice('Voice recognition encountered a network or microphone issue.');
+        } else {
+          setVoiceStatus('idle');
+        }
+      };
+
+      recognition.onend = () => {
+        recognitionRef.current = null;
+        const settled = [voiceBaseQueryRef.current, finalTranscriptRef.current]
+          .filter(Boolean)
+          .join(' ');
+        if (settled) {
+          setQuery(settled);
+        }
+        setVoiceStatus('idle');
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
     } catch {
-      stopMediaStream();
+      stopVoiceSession(true);
       setVoiceStatus('denied');
     }
   };
@@ -219,7 +301,7 @@ export function ChatComposer({
     }
 
     if (voiceStatus === 'recording' || voiceStatus === 'requesting') {
-      stopMediaStream();
+      stopVoiceSession(true);
       setVoiceStatus('idle');
     }
 
@@ -331,7 +413,7 @@ export function ChatComposer({
             type="button"
             className="chat-composer__banner-action"
             onClick={() => {
-              stopMediaStream();
+              stopVoiceSession(true);
               setVoiceStatus('idle');
             }}
           >
@@ -357,7 +439,7 @@ export function ChatComposer({
             type="button"
             className="chat-composer__banner-action"
             onClick={() => {
-              stopMediaStream();
+              stopVoiceSession(false);
               setVoiceStatus('idle');
             }}
           >

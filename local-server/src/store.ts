@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { runControlledSitemapCrawl } from './crawler.js';
 import { sanitizeKnowledgeText } from './guardrails.js';
 import { buildSeedConflicts, buildSeedDocuments, buildSeedFacts } from './seedKnowledge.js';
 import type {
@@ -480,6 +481,46 @@ export class LocalKnowledgeAndSessionStore {
       stale_documents: this.countStaleDocuments(),
       unresolved_conflicts: this.conflicts.length,
       failures,
+    };
+    return this.getCrawlStatus();
+  }
+
+  async refreshFromSitemap(options: {
+    sitemapUrl: string;
+    allowedDomains: string[];
+    maxUrls?: number;
+    trigger: 'admin_manual' | 'scheduled_24h';
+  }): Promise<CrawlStatusResponse> {
+    const started = new Date();
+    const jobId = `crawl-${crypto.randomBytes(4).toString('hex')}`;
+    const result = await runControlledSitemapCrawl({
+      sitemapUrl: options.sitemapUrl,
+      allowedDomains: options.allowedDomains,
+      maxUrls: options.maxUrls ?? 25,
+    });
+    for (const doc of result.documents) {
+      this.upsertDocument(doc);
+    }
+    const finished = new Date();
+    this.lastCrawl = {
+      job_id: jobId,
+      status: result.failures.length > 0 ? 'COMPLETED_WITH_ERRORS' : 'COMPLETED',
+      trigger: options.trigger,
+      started_at: started.toISOString(),
+      finished_at: finished.toISOString(),
+      last_successful_update:
+        result.documents.length > 0 ? finished.toISOString() : this.lastCrawl.last_successful_update,
+      next_scheduled_refresh: new Date(
+        finished.getTime() + this.crawlIntervalHours * 3600_000,
+      ).toISOString(),
+      urls_discovered: result.discoveredUrls,
+      urls_indexed: result.documents.length,
+      urls_skipped_excluded: result.skippedExcluded,
+      redirects_resolved: result.redirectsResolved,
+      duplicates_collapsed: result.duplicatesCollapsed,
+      stale_documents: this.countStaleDocuments(),
+      unresolved_conflicts: this.conflicts.length,
+      failures: result.failures,
     };
     return this.getCrawlStatus();
   }

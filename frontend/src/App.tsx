@@ -36,6 +36,10 @@ export function App() {
     startNewChat,
     clearSamples,
     restoreSamples,
+    renameConversation,
+    togglePinConversation,
+    toggleArchiveConversation,
+    deleteConversation,
   } = useConversations(selectedLanguage);
 
   return (
@@ -50,6 +54,10 @@ export function App() {
         onNewChat={startNewChat}
         onClearSamples={clearSamples}
         onRestoreSamples={restoreSamples}
+        onRenameConversation={renameConversation}
+        onTogglePinConversation={togglePinConversation}
+        onToggleArchiveConversation={toggleArchiveConversation}
+        onDeleteConversation={deleteConversation}
         currentUser={currentUser}
         onOpenProfile={() => setAuthModalOpen(true)}
       >

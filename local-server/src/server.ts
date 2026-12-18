@@ -285,6 +285,21 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
           return;
         }
         const body = await readJsonBody(req);
+        if (body.mode === 'sitemap_crawl') {
+          const sitemapUrl =
+            typeof body.sitemap_url === 'string' && body.sitemap_url.trim()
+              ? body.sitemap_url.trim()
+              : 'https://www.au.bank.in/sitemap.xml';
+          const status = await runtime.store.refreshFromSitemap({
+            sitemapUrl,
+            allowedDomains: runtime.config.allowedDomains,
+            maxUrls: typeof body.max_urls === 'number' ? Math.min(body.max_urls, 100) : 25,
+            trigger: 'admin_manual',
+          });
+          runtime.orchestrator.refreshIndex();
+          sendJson(req, res, 200, status);
+          return;
+        }
         const mode = body.mode === 'local_snapshot_dir' ? 'local_snapshot_dir' : 'seed_snapshot';
         const status = runtime.store.refresh({
           mode,

@@ -91,5 +91,7 @@ export interface Conversation {
   group: ConversationGroup;
   timestamp: string;
   isSample?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
   messages: ChatMessage[];
 }

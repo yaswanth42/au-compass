@@ -69,22 +69,146 @@ function planQuery(normalized: string, rawQuery: string, session: SessionState):
   return { route: 'rag', resolvedQuery: resolved, usedContext, isPersonalizedAdvice: false };
 }
 
-function languageIntro(lang: SupportedLanguage, title: string, personalized: boolean): string {
+const TERM_GLOSSARY: Array<{ pattern: RegExp; term: string; meaning: string }> = [
+  {
+    pattern: /\bAMB\b|Average Monthly Balance/i,
+    term: 'AMB (Average Monthly Balance)',
+    meaning: 'The average amount left in your account at the end of each day over a calendar month.',
+  },
+  {
+    pattern: /\bAQB\b|Average Quarterly Balance/i,
+    term: 'AQB (Average Quarterly Balance)',
+    meaning: 'The average daily balance maintained across a 3-month quarter.',
+  },
+  {
+    pattern: /\bOVD\b|Officially Valid Document/i,
+    term: 'OVD (Officially Valid Document)',
+    meaning: 'Government-approved ID/address proof like Aadhaar, Passport, Voter ID, or Driving Licence.',
+  },
+  {
+    pattern: /\bvKYC\b|Video KYC/i,
+    term: 'vKYC (Video KYC)',
+    meaning: 'A live video verification call with an agent to complete KYC digitally without visiting a branch.',
+  },
+  {
+    pattern: /\bMITC\b/i,
+    term: 'MITC (Most Important Terms & Conditions)',
+    meaning: 'A short official summary of a card or product’s fees, interest rates, and key rules.',
+  },
+  {
+    pattern: /\bKFS\b|Key Fact Statement/i,
+    term: 'KFS (Key Fact Statement)',
+    meaning: 'A plain-summary sheet given before loan approval showing exact interest (APR), fees, and EMI terms.',
+  },
+  {
+    pattern: /\bDICGC\b/i,
+    term: 'DICGC Insurance',
+    meaning: 'Government-backed deposit protection covering up to ₹5,00,000 per depositor per bank.',
+  },
+  {
+    pattern: /\bNEFT\b|\bRTGS\b|\bIMPS\b/i,
+    term: 'NEFT / RTGS / IMPS',
+    meaning: 'Bank transfer modes: IMPS is instant, NEFT works in 24×7 half-hourly batches, and RTGS is instant for ₹2,00,000+.',
+  },
+  {
+    pattern: /\bLTV\b/i,
+    term: 'LTV (Loan-to-Value)',
+    meaning: 'The maximum share of the gold or property value the bank can lend you.',
+  },
+  {
+    pattern: /\bNACH\b/i,
+    term: 'NACH Mandate',
+    meaning: 'An auto-debit instruction that automatically pays recurring EMIs, SIPs, or bills.',
+  },
+  {
+    pattern: /\bNRE\b|\bNRO\b/i,
+    term: 'NRE vs NRO',
+    meaning: 'NRE holds foreign earnings (tax-free in India, freely transferable abroad); NRO manages Indian income like rent.',
+  },
+];
+
+function formatReadableDate(isoDate: string): string {
+  const parsed = Date.parse(`${isoDate}T00:00:00Z`);
+  if (Number.isNaN(parsed)) return isoDate;
+  return new Date(parsed).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+function cleanDocumentSummaryText(
+  rawText: string,
+  lang: SupportedLanguage,
+): string {
+  const markerIdx = rawText.indexOf('Hindi / Hinglish summary:');
+  const englishPart = (markerIdx >= 0 ? rawText.slice(0, markerIdx) : rawText).trim();
+  const hindiPart = markerIdx >= 0 ? rawText.slice(markerIdx + 'Hindi / Hinglish summary:'.length).trim() : '';
+
+  if ((lang === 'HI' || lang === 'Hinglish') && hindiPart) {
+    return hindiPart;
+  }
+  return englishPart;
+}
+
+function pickCleanSentences(
+  text: string,
+  maxSentences: number,
+  excludeLowerSet?: Set<string>,
+): string[] {
+  const sentences = text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 20);
+  const picked: string[] = [];
+  for (const s of sentences) {
+    const norm = s.toLowerCase();
+    if (excludeLowerSet?.has(norm)) continue;
+    excludeLowerSet?.add(norm);
+    picked.push(s);
+    if (picked.length >= maxSentences) break;
+  }
+  return picked;
+}
+
+function extractPlainTerms(combinedText: string, lang: SupportedLanguage): string[] {
+  const matches: string[] = [];
+  for (const entry of TERM_GLOSSARY) {
+    if (entry.pattern.test(combinedText)) {
+      matches.push(
+        lang === 'Hinglish'
+          ? `${entry.term}: ${entry.meaning}`
+          : `${entry.term} — ${entry.meaning}`,
+      );
+    }
+    if (matches.length >= 4) break;
+  }
+  return matches;
+}
+
+function languageIntro(
+  lang: SupportedLanguage,
+  doc: RetrievalHit['document'],
+  directLead: string,
+  personalized: boolean,
+): string {
   if (lang === 'HI') {
-    const base = `AU Small Finance Bank की आधिकारिक जानकारी (${title}) के आधार पर:`;
-    return personalized
-      ? `${base} यह सामान्य उत्पाद जानकारी है, व्यक्तिगत वित्तीय सलाह नहीं है। अपनी आवश्यकता के अनुसार विकल्प देखें।`
-      : base;
+    const note = personalized
+      ? ' (यह सामान्य उत्पाद जानकारी है, व्यक्तिगत सलाह नहीं।)'
+      : '';
+    return `${directLead}${note}`;
   }
   if (lang === 'Hinglish') {
-    const base = `AU Small Finance Bank ki official jaankari (${title}) ke hisaab se:`;
-    return personalized
-      ? `${base} Yeh general product information hai, personalised financial advice nahi hai. Apni zaroorat ke hisaab se options compare karein.`
-      : base;
+    const note = personalized
+      ? ' (Note: Yeh general product info hai, personalised advice nahi — apni zaroorat ke hisaab se options compare karein.)'
+      : '';
+    return `${directLead}${note}`;
   }
-  return personalized
-    ? `Based on official AU Small Finance Bank documentation (${title}) — note that this is general product information rather than personalised financial advice:`
-    : `Based on verified AU Small Finance Bank public documentation (${title}):`;
+  const adviceNote = personalized
+    ? ' This is general product guidance rather than personalised financial advice.'
+    : '';
+  return `${directLead}${adviceNote}`;
 }
 
 function defaultFollowUps(lang: SupportedLanguage, category: string): string[] {
@@ -625,42 +749,46 @@ export class LocalCompassOrchestrator {
     );
     const activeProvider = ollamaText ? 'ollama' : this.config.llmProvider;
 
+    const usedSentences = new Set<string>();
+    const topCleanText = cleanDocumentSummaryText(topDoc.clean_text, responseLang);
+    const leadSentences = pickCleanSentences(topCleanText, 2, usedSentences);
+    const directLead =
+      leadSentences.join(' ') || cleanDocumentSummaryText(hits[0].matchedSnippet, responseLang);
+
     const blocks: AssistantSectionBlock[] = [
       {
         type: 'paragraph',
         text:
           ollamaText ??
-          languageIntro(responseLang, topDoc.title, plan.isPersonalizedAdvice),
+          languageIntro(responseLang, topDoc, directLead, plan.isPersonalizedAdvice),
       },
     ];
 
-    const summaryBullets = hits
-      .slice(0, plan.route === 'hybrid' ? 3 : 2)
-      .map((h) => `${h.matchedSnippet} (Effective: ${h.document.effective_date})`);
+    const keyTakeaways: string[] = [];
+    for (const h of hits.slice(0, 3)) {
+      const cleaned = cleanDocumentSummaryText(h.document.clean_text, responseLang);
+      for (const sentence of pickCleanSentences(cleaned, 2, usedSentences)) {
+        keyTakeaways.push(sentence);
+        if (keyTakeaways.length >= 3) break;
+      }
+      if (keyTakeaways.length >= 3) break;
+    }
 
-    if (!ollamaText && summaryBullets.length > 0) {
+    if (!ollamaText && keyTakeaways.length > 0) {
       blocks.push({
         type: 'heading',
-        text: responseLang === 'HI' ? 'मुख्य बिंदु (आधिकारिक स्रोत से)' : 'Key Verified Details',
+        text:
+          responseLang === 'HI'
+            ? 'मुख्य बातें (सरल शब्दों में)'
+            : responseLang === 'Hinglish'
+              ? 'Zaroori Baatein (Aasaan Bhasha Me)'
+              : 'Key Takeaways',
       });
-      blocks.push({ type: 'list', ordered: false, items: summaryBullets });
+      blocks.push({ type: 'list', ordered: false, items: keyTakeaways });
     }
 
-    if (facts.length > 0) {
-      blocks.push({
-        type: 'cards',
-        items: facts.slice(0, 3).map((f) => ({
-          id: f.fact_id,
-          title: `${f.product_name} — ${f.metric_name}`,
-          category: f.category,
-          summary: f.metric_value,
-          highlights: [
-            { label: 'Effective Date', value: f.effective_date },
-            { label: 'Condition', value: f.conditions || 'See official schedule' },
-          ],
-        })),
-      });
-    }
+    const hasTable =
+      topDoc.tables.length > 0 || (plan.route === 'hybrid' && hits.length >= 2);
 
     if (topDoc.tables.length > 0) {
       const tbl = topDoc.tables[0];
@@ -673,18 +801,49 @@ export class LocalCompassOrchestrator {
         });
       }
     } else if (plan.route === 'hybrid' && hits.length >= 2) {
-      // Dynamic multi-document comparison table fusion
       blocks.push({
         type: 'table',
-        caption: 'Cross-Page Evidence Comparison',
-        headers: ['Official Source', 'Category', 'Effective Date', 'Verified Summary'],
+        caption: 'Side-by-Side Comparison',
+        headers: ['Topic / Product', 'Updated', 'Key Summary'],
         rows: hits.slice(0, 3).map((h) => [
-          h.document.title,
-          h.document.category,
-          h.document.effective_date,
-          h.matchedSnippet,
+          h.document.title.replace(/^AU (?:Small Finance )?Bank\s*[—-]\s*/i, ''),
+          formatReadableDate(h.document.effective_date),
+          pickCleanSentences(cleanDocumentSummaryText(h.document.clean_text, responseLang), 1)[0] ??
+            cleanDocumentSummaryText(h.matchedSnippet, responseLang),
         ]),
       });
+    }
+
+    if (!hasTable && facts.length > 0) {
+      blocks.push({
+        type: 'cards',
+        items: facts.slice(0, 2).map((f) => ({
+          id: f.fact_id,
+          title: `${f.product_name} — ${f.metric_name}`,
+          category: `Updated ${formatReadableDate(f.effective_date)}`,
+          summary: f.metric_value,
+          highlights: f.conditions ? [{ label: 'Note', value: f.conditions }] : [],
+        })),
+      });
+    }
+
+    const glossarySourceText = [
+      directLead,
+      ...keyTakeaways,
+      ...facts.slice(0, 3).map((f) => `${f.metric_name} ${f.metric_value}`),
+    ].join(' ');
+    const termExplanations = extractPlainTerms(glossarySourceText, responseLang);
+    if (!ollamaText && termExplanations.length > 0) {
+      blocks.push({
+        type: 'heading',
+        text:
+          responseLang === 'HI'
+            ? 'बैंकिंग शब्दों का सरल अर्थ'
+            : responseLang === 'Hinglish'
+              ? 'Banking Terms ka Simple Matlab'
+              : 'Plain-Language Terms Explained',
+      });
+      blocks.push({ type: 'list', ordered: false, items: termExplanations });
     }
 
     if (req.attachment_names && req.attachment_names.length > 0) {
@@ -697,16 +856,17 @@ export class LocalCompassOrchestrator {
     if (preCheck.has_conflict_warning) {
       blocks.push({
         type: 'paragraph',
-        text: 'Notice: An active source discrepancy was detected on a related tariff notice. Conflicting figures are not blended—please confirm the exact applicable tariff on the official Service Fees & Charges page before transacting.',
+        text: 'Notice: A newer tariff notice conflicts with an older schedule entry. Conflicting numbers are not mixed — please double-check the official Service Fees page before transacting.',
       });
     }
 
     const plainText = ollamaText
       ? ollamaText
-      : [...summaryBullets, ...facts.slice(0, 3).map((f) => f.metric_value)].join(' ');
+      : [directLead, ...keyTakeaways, ...facts.slice(0, 2).map((f) => f.metric_value)].join(' ');
     const safeOut = validateOutputSafety(plainText);
     const verification = this.verifyGrounding(plainText, hits, facts, safeOut.flags);
     const citations = this.buildCitations(hits.slice(0, 3));
+    const readableDate = formatReadableDate(topDoc.effective_date);
 
     session.lastCategory = topDoc.category;
     session.lastProductTags = [...topDoc.product_tags];
@@ -738,10 +898,10 @@ export class LocalCompassOrchestrator {
       response_language: responseLang,
       category: topDoc.category,
       verification_label: verification.grounded
-        ? `Verified against ${citations.length} official AU Bank source(s)`
-        : 'Partial evidence match — verify against official schedule',
+        ? `Verified · Updated ${readableDate}`
+        : `Verify Official Schedule · Updated ${readableDate}`,
       verification_note:
-        `Effective date checked (${topDoc.effective_date}) · Provider: ${activeProvider}` +
+        `Last updated on AU Bank official source: ${readableDate} (${topDoc.effective_date})` +
         (verification.has_conflict_warning
           ? ` · Conflict notice: ${verification.conflict_details}`
           : ''),

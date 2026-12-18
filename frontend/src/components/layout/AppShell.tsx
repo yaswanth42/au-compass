@@ -14,6 +14,10 @@ export interface AppShellProps {
   onNewChat: () => void;
   onClearSamples: () => void;
   onRestoreSamples: () => void;
+  onRenameConversation: (conversationId: string, nextTitle: string) => void;
+  onTogglePinConversation: (conversationId: string) => void;
+  onToggleArchiveConversation: (conversationId: string) => void;
+  onDeleteConversation: (conversationId: string) => void;
   currentUser: UserProfile | null;
   onOpenProfile: () => void;
   children: ReactNode;
@@ -29,6 +33,10 @@ export function AppShell({
   onNewChat,
   onClearSamples,
   onRestoreSamples,
+  onRenameConversation,
+  onTogglePinConversation,
+  onToggleArchiveConversation,
+  onDeleteConversation,
   currentUser,
   onOpenProfile,
   children,
@@ -50,6 +58,10 @@ export function AppShell({
         onNewChat={onNewChat}
         onClearSamples={onClearSamples}
         onRestoreSamples={onRestoreSamples}
+        onRenameConversation={onRenameConversation}
+        onTogglePinConversation={onTogglePinConversation}
+        onToggleArchiveConversation={onToggleArchiveConversation}
+        onDeleteConversation={onDeleteConversation}
       />
 
       <div className="app-shell__workspace">

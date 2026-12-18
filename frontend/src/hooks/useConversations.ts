@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   apiChatResponseService,
+  getApiBaseUrl,
   type ExtendedChatQueryRequest,
 } from '../services/apiChatResponseService';
 import type { ChatResponseService } from '../services/chatResponseService';
@@ -10,6 +11,23 @@ import type {
   MessageFeedback,
   SupportedLanguage,
 } from '../types/conversation';
+
+const CHAT_HISTORY_STORAGE_KEY = 'au_compass_chat_history_v1';
+
+function loadInitialConversations(): Conversation[] {
+  try {
+    const raw = localStorage.getItem(CHAT_HISTORY_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Conversation[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Ignore corrupt local history
+  }
+  return [...INITIAL_SAMPLE_CONVERSATIONS];
+}
 
 function createId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -34,15 +52,27 @@ export function useConversations(
     ): ReturnType<ChatResponseService['generateResponse']>;
   } = apiChatResponseService,
 ) {
-  const [conversations, setConversations] = useState<Conversation[]>(() => [
-    ...INITIAL_SAMPLE_CONVERSATIONS,
-  ]);
+  const [conversations, setConversations] = useState<Conversation[]>(() =>
+    loadInitialConversations(),
+  );
   const [activeConversationId, setActiveConversationId] = useState<
     string | null
   >(null);
   const [samplesHidden, setSamplesHidden] = useState<boolean>(false);
 
   const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    try {
+      const persistable = conversations.map((conv) => ({
+        ...conv,
+        messages: conv.messages.filter((msg) => msg.status !== 'loading'),
+      }));
+      localStorage.setItem(CHAT_HISTORY_STORAGE_KEY, JSON.stringify(persistable));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [conversations]);
 
   useEffect(() => {
     return () => {
@@ -325,7 +355,65 @@ export function useConversations(
 
   const restoreSamples = useCallback(() => {
     setSamplesHidden(false);
+    setConversations((prev) => {
+      const existingIds = new Set(prev.map((c) => c.id));
+      const missingSamples = INITIAL_SAMPLE_CONVERSATIONS.filter(
+        (s) => !existingIds.has(s.id),
+      );
+      return missingSamples.length > 0 ? [...prev, ...missingSamples] : prev;
+    });
   }, []);
+
+  const renameConversation = useCallback((conversationId: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim();
+    if (!trimmed) return;
+    setConversations((prev) =>
+      prev.map((conv) =>
+        conv.id === conversationId ? { ...conv, title: trimmed } : conv,
+      ),
+    );
+  }, []);
+
+  const togglePinConversation = useCallback((conversationId: string) => {
+    setConversations((prev) =>
+      prev.map((conv) =>
+        conv.id === conversationId
+          ? {
+              ...conv,
+              pinned: !conv.pinned,
+              archived: !conv.pinned ? false : conv.archived,
+            }
+          : conv,
+      ),
+    );
+  }, []);
+
+  const toggleArchiveConversation = useCallback((conversationId: string) => {
+    setConversations((prev) =>
+      prev.map((conv) =>
+        conv.id === conversationId
+          ? {
+              ...conv,
+              archived: !conv.archived,
+              pinned: !conv.archived ? false : conv.pinned,
+            }
+          : conv,
+      ),
+    );
+  }, []);
+
+  const deleteConversation = useCallback(
+    (conversationId: string) => {
+      setConversations((prev) => prev.filter((conv) => conv.id !== conversationId));
+      setActiveConversationId((prevId) => (prevId === conversationId ? null : prevId));
+      void fetch(`${getApiBaseUrl()}/api/v1/sessions/${encodeURIComponent(conversationId)}`, {
+        method: 'DELETE',
+      }).catch(() => {
+        // Backend session cleanup is best-effort
+      });
+    },
+    [],
+  );
 
   return {
     conversations: visibleConversations,
@@ -340,5 +428,9 @@ export function useConversations(
     startNewChat,
     clearSamples,
     restoreSamples,
+    renameConversation,
+    togglePinConversation,
+    toggleArchiveConversation,
+    deleteConversation,
   };
 }
