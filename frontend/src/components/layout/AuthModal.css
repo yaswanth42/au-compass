@@ -12,8 +12,8 @@
 
 .auth-modal {
   width: 100%;
-  max-width: 460px;
-  max-height: 90vh;
+  max-width: 490px;
+  max-height: 92vh;
   overflow-y: auto;
   background-color: var(--surface-primary);
   border: 1px solid var(--border-default);
@@ -95,7 +95,7 @@
   border: 1px solid var(--border-default);
   background-color: var(--surface-subtle);
   color: var(--text-secondary);
-  font-size: 0.8125rem;
+  font-size: 0.8rem;
   font-weight: 600;
   cursor: pointer;
   transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
@@ -139,9 +139,8 @@
   font-size: 0.78rem;
   line-height: 1.45;
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 0.6rem;
+  flex-direction: column;
+  gap: 0.45rem;
 }
 
 .auth-modal__banner--error {
@@ -156,19 +155,10 @@
   color: #0b6e61;
 }
 
-.auth-modal__banner--demo {
-  border: 1px dashed rgba(16, 31, 53, 0.28);
+.auth-modal__banner--info {
+  border: 1px solid var(--border-default);
   background-color: var(--surface-subtle);
-  color: var(--text-primary);
-  align-items: center;
-}
-
-.auth-modal__demo-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.92rem;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  color: var(--surface-navy);
+  color: var(--text-secondary);
 }
 
 .auth-modal__form {
@@ -297,6 +287,7 @@
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
+  align-self: flex-start;
 }
 
 .auth-modal__link-btn:hover {
@@ -346,7 +337,7 @@
   gap: 0.4rem;
 }
 
-.auth-modal__secondary-btn:hover {
+.auth-modal__secondary-btn:hover:not(:disabled) {
   background-color: var(--surface-subtle);
 }
 
@@ -383,11 +374,30 @@
   flex-shrink: 0;
 }
 
+.auth-modal__profile-name-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
 .auth-modal__profile-name {
   margin: 0;
   font-size: 0.95rem;
   font-weight: 700;
   color: var(--text-primary);
+}
+
+.auth-modal__verified-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: var(--radius-pill);
+  background-color: rgba(11, 138, 122, 0.12);
+  color: #0b6e61;
+  font-size: 0.68rem;
+  font-weight: 700;
 }
 
 .auth-modal__profile-email {
@@ -421,6 +431,39 @@
 .auth-modal__meta-val {
   color: var(--text-primary);
   font-weight: 600;
+}
+
+.auth-modal__sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.auth-modal__session-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background-color: var(--surface-subtle);
+}
+
+.auth-modal__session-title {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.auth-modal__session-meta {
+  margin: 0.18rem 0 0;
+  font-size: 0.71rem;
+  color: var(--text-muted);
 }
 
 .auth-modal__profile-actions {

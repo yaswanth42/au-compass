@@ -1,8 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { URL } from 'node:url';
-import { AuthError, LocalAuthService } from './auth.js';
+import { AuthError, LocalAuthService, type RequestClientMeta } from './auth.js';
 import { loadConfig, type LocalServerConfig } from './config.js';
 import { LocalCompassOrchestrator } from './orchestrator.js';
 import { TRUSTED_SOURCE_DIRECTORY } from './seedKnowledge.js';
@@ -44,22 +45,170 @@ export function createRuntime(overrides: Partial<LocalServerConfig> = {}): AppRu
   };
 }
 
-function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
+const SESSION_COOKIE_NAME = 'au_compass_session';
+const CSRF_COOKIE_NAME = 'au_compass_csrf';
+const SESSION_MAX_AGE_SECONDS = 7 * 24 * 3600;
+
+interface AuthRateEntry {
+  timestamps: number[];
+}
+
+const authRateBuckets = new Map<string, AuthRateEntry>();
+
+function checkAuthRateLimit(ipAddress: string, maxRequests = 25, windowMs = 60_000): void {
+  const now = Date.now();
+  const entry = authRateBuckets.get(ipAddress) ?? { timestamps: [] };
+  entry.timestamps = entry.timestamps.filter((ts) => now - ts < windowMs);
+  if (entry.timestamps.length >= maxRequests) {
+    throw new Error('RATE_LIMIT_EXCEEDED');
+  }
+  entry.timestamps.push(now);
+  authRateBuckets.set(ipAddress, entry);
+}
+
+function isAllowedOrigin(origin: string | undefined): origin is string {
+  if (!origin) return false;
+  const configured = (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (configured.includes(origin)) return true;
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+}
+
+function buildSecurityAndCorsHeaders(
+  req: http.IncomingMessage,
+  isAuthRoute = false,
+): Record<string, string | string[]> {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const headers: Record<string, string | string[]> = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Token, Authorization',
-  });
+    'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Token, Authorization, X-CSRF-Token',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+  };
+
+  if (isAllowedOrigin(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    headers['Access-Control-Allow-Credentials'] = 'true';
+    headers.Vary = 'Origin';
+  } else if (isAuthRoute) {
+    headers['Access-Control-Allow-Origin'] = 'http://localhost:5173';
+    headers.Vary = 'Origin';
+  } else {
+    headers['Access-Control-Allow-Origin'] = '*';
+  }
+
+  if (isAuthRoute) {
+    headers['Cache-Control'] = 'no-store, max-age=0';
+    headers.Pragma = 'no-cache';
+  }
+  return headers;
+}
+
+function sendJson(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  status: number,
+  payload: unknown,
+  options: { isAuthRoute?: boolean; setCookies?: string[] } = {},
+): void {
+  const body = JSON.stringify(payload);
+  const headers = buildSecurityAndCorsHeaders(req, options.isAuthRoute);
+  if (options.setCookies && options.setCookies.length > 0) {
+    headers['Set-Cookie'] = options.setCookies;
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
-function extractBearerToken(req: http.IncomingMessage): string | undefined {
+function parseCookies(req: http.IncomingMessage): Record<string, string> {
+  const raw = req.headers.cookie;
+  if (!raw || typeof raw !== 'string') return {};
+  const result: Record<string, string> = {};
+  for (const part of raw.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = decodeURIComponent(part.slice(eqIdx + 1).trim());
+    if (key) result[key] = val;
+  }
+  return result;
+}
+
+function extractSessionToken(req: http.IncomingMessage): {
+  token: string | undefined;
+  viaCookie: boolean;
+} {
   const authHeader = req.headers.authorization;
-  if (!authHeader || typeof authHeader !== 'string') return undefined;
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
-  return match ? match[1].trim() : undefined;
+  if (authHeader && typeof authHeader === 'string') {
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    if (match) {
+      return { token: match[1].trim(), viaCookie: false };
+    }
+  }
+  const cookies = parseCookies(req);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  return { token: cookieToken || undefined, viaCookie: Boolean(cookieToken) };
+}
+
+function isSecureRequest(req: http.IncomingMessage): boolean {
+  return req.headers['x-forwarded-proto'] === 'https';
+}
+
+function buildAuthCookies(
+  req: http.IncomingMessage,
+  rawSessionToken: string,
+): { cookies: string[]; csrfToken: string } {
+  const secureFlag = isSecureRequest(req) ? '; Secure' : '';
+  const csrfToken = crypto.randomBytes(24).toString('base64url');
+  return {
+    csrfToken,
+    cookies: [
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawSessionToken)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}${secureFlag}`,
+      `${CSRF_COOKIE_NAME}=${encodeURIComponent(csrfToken)}; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}${secureFlag}`,
+    ],
+  };
+}
+
+function clearAuthCookies(req: http.IncomingMessage): string[] {
+  const secureFlag = isSecureRequest(req) ? '; Secure' : '';
+  return [
+    `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secureFlag}`,
+    `${CSRF_COOKIE_NAME}=; SameSite=Lax; Path=/; Max-Age=0${secureFlag}`,
+  ];
+}
+
+function assertValidOriginAndCsrf(req: http.IncomingMessage, requireCsrfCookie: boolean): void {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (origin && !isAllowedOrigin(origin)) {
+    throw new AuthError(403, 'Origin not permitted.');
+  }
+
+  const { viaCookie } = extractSessionToken(req);
+  if (requireCsrfCookie && viaCookie) {
+    const cookies = parseCookies(req);
+    const cookieCsrf = cookies[CSRF_COOKIE_NAME] ?? '';
+    const headerCsrfRaw = req.headers['x-csrf-token'];
+    const headerCsrf = typeof headerCsrfRaw === 'string' ? headerCsrfRaw.trim() : '';
+    const a = Buffer.from(cookieCsrf, 'utf8');
+    const b = Buffer.from(headerCsrf, 'utf8');
+    if (a.length === 0 || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      throw new AuthError(403, 'Invalid or missing CSRF verification token.', 'CSRF_INVALID');
+    }
+  }
+}
+
+function extractClientMeta(req: http.IncomingMessage): RequestClientMeta {
+  const fwd = req.headers['x-forwarded-for'];
+  const ip =
+    typeof fwd === 'string'
+      ? fwd.split(',')[0].trim()
+      : req.socket.remoteAddress ?? 'unknown';
+  const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : 'Unknown client';
+  return { ipAddress: ip, userAgent: ua };
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -74,23 +223,20 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
 
 export function createHttpServer(runtime: AppRuntime): http.Server {
   return http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+    const pathname = url.pathname;
+    const prefix = `/api/${runtime.config.apiVersion}`;
+    const isAuthRoute = pathname.startsWith(`${prefix}/auth/`);
+
     if (req.method === 'OPTIONS') {
-      res.writeHead(204, {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Token, Authorization',
-      });
+      res.writeHead(204, buildSecurityAndCorsHeaders(req, isAuthRoute));
       res.end();
       return;
     }
 
-    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-    const pathname = url.pathname;
-    const prefix = `/api/${runtime.config.apiVersion}`;
-
     try {
       if (req.method === 'GET' && pathname === '/health') {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           status: 'ok',
           service: 'AU Compass Local Server',
           environment: runtime.config.appEnv,
@@ -101,7 +247,7 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/sources`) {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           official_domain: 'https://www.au.bank.in',
           sources: TRUSTED_SOURCE_DIRECTORY,
         });
@@ -111,31 +257,31 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
       if (req.method === 'POST' && pathname === `${prefix}/chat`) {
         const body = (await readJsonBody(req)) as unknown as ChatRequest;
         if (!body.query || typeof body.query !== 'string' || !body.query.trim()) {
-          sendJson(res, 422, { detail: 'query must be a non-empty string' });
+          sendJson(req, res, 422, { detail: 'query must be a non-empty string' });
           return;
         }
         const clientId = req.socket.remoteAddress ?? 'anonymous';
         const response = await runtime.orchestrator.handleChat(body, clientId);
-        sendJson(res, 200, response);
+        sendJson(req, res, 200, response);
         return;
       }
 
       if (req.method === 'DELETE' && pathname.startsWith(`${prefix}/sessions/`)) {
         const convId = decodeURIComponent(pathname.slice(`${prefix}/sessions/`.length));
         runtime.store.deleteSession(convId);
-        sendJson(res, 200, { status: 'deleted', conversation_id: convId });
+        sendJson(req, res, 200, { status: 'deleted', conversation_id: convId });
         return;
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/admin/crawl/status`) {
-        sendJson(res, 200, runtime.store.getCrawlStatus());
+        sendJson(req, res, 200, runtime.store.getCrawlStatus());
         return;
       }
 
       if (req.method === 'POST' && pathname === `${prefix}/admin/crawl/refresh`) {
         const token = req.headers['x-admin-token'];
         if (runtime.config.adminToken && token !== runtime.config.adminToken) {
-          sendJson(res, 401, { detail: 'Invalid or missing X-Admin-Token header.' });
+          sendJson(req, res, 401, { detail: 'Invalid or missing X-Admin-Token header.' });
           return;
         }
         const body = await readJsonBody(req);
@@ -147,28 +293,28 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
           maxUrls: typeof body.max_urls === 'number' ? body.max_urls : 5000,
         });
         runtime.orchestrator.refreshIndex();
-        sendJson(res, 200, status);
+        sendJson(req, res, 200, status);
         return;
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/admin/documents`) {
         const includeSuperseded = url.searchParams.get('include_superseded') === 'true';
-        sendJson(res, 200, runtime.store.listDocuments(includeSuperseded));
+        sendJson(req, res, 200, runtime.store.listDocuments(includeSuperseded));
         return;
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/admin/facts`) {
-        sendJson(res, 200, runtime.store.listFacts());
+        sendJson(req, res, 200, runtime.store.listFacts());
         return;
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/admin/conflicts`) {
-        sendJson(res, 200, runtime.store.listConflicts());
+        sendJson(req, res, 200, runtime.store.listConflicts());
         return;
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/admin/metrics`) {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           environment: runtime.config.appEnv,
           llm_provider: runtime.config.llmProvider,
           config_version: runtime.activeConfigVersion,
@@ -180,7 +326,7 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/admin/config`) {
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           active_config_version: runtime.activeConfigVersion,
           api_version: runtime.config.apiVersion,
           max_output_tokens: runtime.config.maxOutputTokens,
@@ -194,13 +340,13 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
       if (req.method === 'POST' && pathname === `${prefix}/admin/config/rollback`) {
         const token = req.headers['x-admin-token'];
         if (runtime.config.adminToken && token !== runtime.config.adminToken) {
-          sendJson(res, 401, { detail: 'Invalid or missing X-Admin-Token header.' });
+          sendJson(req, res, 401, { detail: 'Invalid or missing X-Admin-Token header.' });
           return;
         }
         const body = await readJsonBody(req);
         const target = typeof body.target_version === 'string' ? body.target_version : '';
         if (!runtime.configHistory.some((h) => h.version === target)) {
-          sendJson(res, 404, { detail: 'Target configuration version not found.' });
+          sendJson(req, res, 404, { detail: 'Target configuration version not found.' });
           return;
         }
         runtime.activeConfigVersion = target;
@@ -208,7 +354,7 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
           version: target,
           note: `Rollback: ${typeof body.reason === 'string' ? body.reason : 'Admin rollback'}`,
         });
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           status: 'rolled_back',
           active_config_version: runtime.activeConfigVersion,
           history: runtime.configHistory,
@@ -219,82 +365,228 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
       if (req.method === 'GET' && pathname === `${prefix}/eval/summary`) {
         const reportPath = path.resolve(process.cwd(), '..', 'eval', 'results', 'latest_report.json');
         if (!fs.existsSync(reportPath)) {
-          sendJson(res, 404, { detail: 'Benchmark report not yet generated. Run npm run eval.' });
+          sendJson(req, res, 404, { detail: 'Benchmark report not yet generated. Run npm run eval.' });
           return;
         }
-        sendJson(res, 200, JSON.parse(fs.readFileSync(reportPath, 'utf8')));
+        sendJson(req, res, 200, JSON.parse(fs.readFileSync(reportPath, 'utf8')));
         return;
       }
 
-      // Profile Authentication Routes (Register / Login / Forgot & Reset Password / Session)
+      // Hardened Profile Authentication Routes (2-step verified signup, HttpOnly cookies, CSRF, lockout & sessions)
+      if (isAuthRoute) {
+        checkAuthRateLimit(extractClientMeta(req).ipAddress);
+      }
+
       if (req.method === 'POST' && pathname === `${prefix}/auth/register`) {
+        assertValidOriginAndCsrf(req, false);
         const body = await readJsonBody(req);
-        const result = runtime.auth.register({
+        const result = await runtime.auth.register({
           full_name: String(body.full_name ?? ''),
           email: String(body.email ?? ''),
           password: String(body.password ?? ''),
         });
-        sendJson(res, 201, result);
+        sendJson(req, res, 201, result, { isAuthRoute: true });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === `${prefix}/auth/verify-email`) {
+        assertValidOriginAndCsrf(req, false);
+        const body = await readJsonBody(req);
+        const { user, token } = runtime.auth.verifyEmail(
+          {
+            email: String(body.email ?? ''),
+            code: String(body.code ?? ''),
+          },
+          extractClientMeta(req),
+        );
+        const { cookies, csrfToken } = buildAuthCookies(req, token);
+        sendJson(
+          req,
+          res,
+          200,
+          { user, csrf_token: csrfToken },
+          { isAuthRoute: true, setCookies: cookies },
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === `${prefix}/auth/resend-verification`) {
+        assertValidOriginAndCsrf(req, false);
+        const body = await readJsonBody(req);
+        const result = await runtime.auth.resendVerification({
+          email: String(body.email ?? ''),
+        });
+        sendJson(req, res, 200, result, { isAuthRoute: true });
         return;
       }
 
       if (req.method === 'POST' && pathname === `${prefix}/auth/login`) {
+        assertValidOriginAndCsrf(req, false);
         const body = await readJsonBody(req);
-        const result = runtime.auth.login({
-          email: String(body.email ?? ''),
-          password: String(body.password ?? ''),
-        });
-        sendJson(res, 200, result);
+        const { user, token } = runtime.auth.login(
+          {
+            email: String(body.email ?? ''),
+            password: String(body.password ?? ''),
+          },
+          extractClientMeta(req),
+        );
+        const { cookies, csrfToken } = buildAuthCookies(req, token);
+        sendJson(
+          req,
+          res,
+          200,
+          { user, csrf_token: csrfToken },
+          { isAuthRoute: true, setCookies: cookies },
+        );
         return;
       }
 
       if (req.method === 'POST' && pathname === `${prefix}/auth/forgot-password`) {
+        assertValidOriginAndCsrf(req, false);
         const body = await readJsonBody(req);
-        const result = runtime.auth.forgotPassword({
+        const result = await runtime.auth.forgotPassword({
           email: String(body.email ?? ''),
         });
-        sendJson(res, 200, result);
+        sendJson(req, res, 200, result, { isAuthRoute: true });
         return;
       }
 
       if (req.method === 'POST' && pathname === `${prefix}/auth/reset-password`) {
+        assertValidOriginAndCsrf(req, false);
         const body = await readJsonBody(req);
         const result = runtime.auth.resetPassword({
           email: String(body.email ?? ''),
           reset_code: String(body.reset_code ?? ''),
           new_password: String(body.new_password ?? ''),
         });
-        sendJson(res, 200, result);
+        sendJson(
+          req,
+          res,
+          200,
+          result,
+          { isAuthRoute: true, setCookies: clearAuthCookies(req) },
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === `${prefix}/auth/change-password`) {
+        assertValidOriginAndCsrf(req, true);
+        const body = await readJsonBody(req);
+        const { token } = extractSessionToken(req);
+        const result = runtime.auth.changePassword(
+          token,
+          {
+            current_password: String(body.current_password ?? ''),
+            new_password: String(body.new_password ?? ''),
+          },
+          extractClientMeta(req),
+        );
+        const { cookies, csrfToken } = buildAuthCookies(req, result.token);
+        sendJson(
+          req,
+          res,
+          200,
+          { user: result.user, message: result.message, csrf_token: csrfToken },
+          { isAuthRoute: true, setCookies: cookies },
+        );
         return;
       }
 
       if (req.method === 'GET' && pathname === `${prefix}/auth/me`) {
-        const user = runtime.auth.getUserByToken(extractBearerToken(req));
+        const { token } = extractSessionToken(req);
+        const user = runtime.auth.getUserByToken(token);
         if (!user) {
-          sendJson(res, 401, { detail: 'Not authenticated.' });
+          sendJson(req, res, 401, { detail: 'Not authenticated.' }, { isAuthRoute: true });
           return;
         }
-        sendJson(res, 200, { user });
+        const cookies = parseCookies(req);
+        const existingCsrf = cookies[CSRF_COOKIE_NAME];
+        if (!existingCsrf) {
+          const freshCsrf = crypto.randomBytes(24).toString('base64url');
+          const secureFlag = isSecureRequest(req) ? '; Secure' : '';
+          sendJson(
+            req,
+            res,
+            200,
+            { user, csrf_token: freshCsrf },
+            {
+              isAuthRoute: true,
+              setCookies: [
+                `${CSRF_COOKIE_NAME}=${encodeURIComponent(freshCsrf)}; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_SECONDS}${secureFlag}`,
+              ],
+            },
+          );
+          return;
+        }
+        sendJson(req, res, 200, { user, csrf_token: existingCsrf }, { isAuthRoute: true });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === `${prefix}/auth/sessions`) {
+        const { token } = extractSessionToken(req);
+        const sessions = runtime.auth.listSessions(token);
+        sendJson(req, res, 200, { sessions }, { isAuthRoute: true });
+        return;
+      }
+
+      if (req.method === 'DELETE' && pathname.startsWith(`${prefix}/auth/sessions/`)) {
+        assertValidOriginAndCsrf(req, true);
+        const { token } = extractSessionToken(req);
+        const sessionId = decodeURIComponent(pathname.slice(`${prefix}/auth/sessions/`.length));
+        const revoked = runtime.auth.revokeSession(token, sessionId);
+        if (!revoked) {
+          sendJson(req, res, 404, { detail: 'Session not found.' }, { isAuthRoute: true });
+          return;
+        }
+        sendJson(req, res, 200, { status: 'revoked', session_id: sessionId }, { isAuthRoute: true });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === `${prefix}/auth/logout-all`) {
+        assertValidOriginAndCsrf(req, true);
+        const { token } = extractSessionToken(req);
+        const revokedCount = runtime.auth.logoutOtherSessions(token);
+        sendJson(
+          req,
+          res,
+          200,
+          { status: 'revoked_other_sessions', revoked_count: revokedCount },
+          { isAuthRoute: true },
+        );
         return;
       }
 
       if (req.method === 'POST' && pathname === `${prefix}/auth/logout`) {
-        runtime.auth.logout(extractBearerToken(req));
-        sendJson(res, 200, { status: 'logged_out' });
+        assertValidOriginAndCsrf(req, true);
+        const { token } = extractSessionToken(req);
+        runtime.auth.logout(token);
+        sendJson(
+          req,
+          res,
+          200,
+          { status: 'logged_out' },
+          { isAuthRoute: true, setCookies: clearAuthCookies(req) },
+        );
         return;
       }
 
-      sendJson(res, 404, { detail: `Route not found: ${req.method} ${pathname}` });
+      sendJson(req, res, 404, { detail: `Route not found: ${req.method} ${pathname}` });
     } catch (err) {
       if (err instanceof AuthError) {
-        sendJson(res, err.statusCode, { detail: err.message });
+        sendJson(
+          req,
+          res,
+          err.statusCode,
+          err.code ? { detail: err.message, code: err.code } : { detail: err.message },
+          { isAuthRoute },
+        );
         return;
       }
       if (err instanceof Error && err.message === 'RATE_LIMIT_EXCEEDED') {
-        sendJson(res, 429, { detail: 'Rate limit exceeded. Please wait briefly before retrying.' });
+        sendJson(req, res, 429, { detail: 'Rate limit exceeded. Please wait briefly before retrying.' }, { isAuthRoute });
         return;
       }
-      sendJson(res, 500, {
+      sendJson(req, res, 500, {
         detail: err instanceof Error ? err.message : 'Internal server error',
       });
     }

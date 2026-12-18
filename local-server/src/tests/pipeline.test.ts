@@ -240,7 +240,29 @@ test('Multilingual Hinglish jailbreak blocked, dynamic HTML conflict detected & 
   }
 });
 
-test('Profile auth: register, password policy, login, forgot-password, reset-password, me & logout', async () => {
+function extractLastCodeFromOutbox(dataDir: string): string {
+  const outboxPath = path.join(dataDir, 'mail_outbox.log');
+  assert.ok(fs.existsSync(outboxPath), 'mail_outbox.log must exist');
+  const content = fs.readFileSync(outboxPath, 'utf8');
+  const matches = [...content.matchAll(/Verification Code:\s*(\d{6})/g)];
+  assert.ok(matches.length > 0, 'Verification code must be dispatched to mail outbox');
+  return matches[matches.length - 1][1];
+}
+
+function parseSetCookieHeader(headers: Headers): Record<string, string> {
+  const setCookies = headers.getSetCookie ? headers.getSetCookie() : [];
+  const map: Record<string, string> = {};
+  for (const raw of setCookies) {
+    const first = raw.split(';')[0];
+    const eqIdx = first.indexOf('=');
+    if (eqIdx > 0) {
+      map[first.slice(0, eqIdx).trim()] = decodeURIComponent(first.slice(eqIdx + 1).trim());
+    }
+  }
+  return map;
+}
+
+test('Hardened profile auth: verified email, HttpOnly cookies, CSRF, hashed sessions, lockout & rotation', async () => {
   const { tmpDir, runtime } = makeTempRuntime();
   const server = createHttpServer(runtime);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -249,97 +271,181 @@ test('Profile auth: register, password policy, login, forgot-password, reset-pas
   const baseUrl = `http://127.0.0.1:${addr.port}`;
 
   try {
-    // Weak password rejected
-    const weakRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        full_name: 'Yaswanth Kumar',
-        email: 'yaswanth@example.com',
-        password: 'weak',
-      }),
-    });
-    assert.equal(weakRes.status, 422);
+    // 1. Weak / common / email-substring passwords rejected (422)
+    for (const badPw of ['weak', 'Password@123', 'Yaswanth@2026!', 'yaswanth#99A']) {
+      const badRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          full_name: 'Yaswanth Kumar',
+          email: 'yaswanth@example.com',
+          password: badPw,
+        }),
+      });
+      assert.equal(badRes.status, 422, `Expected 422 for password "${badPw}"`);
+    }
 
-    // Valid registration
+    // 2. Valid registration sends verification OTP to mail outbox WITHOUT leaking code or issuing session
     const regRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         full_name: 'Yaswanth Kumar',
         email: 'yaswanth@example.com',
-        password: 'Compass@2026',
+        password: 'CompassVault#92',
       }),
     });
     assert.equal(regRes.status, 201);
-    const regJson = (await regRes.json()) as { user: { email: string }; token: string };
-    assert.equal(regJson.user.email, 'yaswanth@example.com');
+    const regJson = (await regRes.json()) as Record<string, unknown>;
+    assert.equal(regJson.requires_verification, true);
+    assert.equal('demo_reset_code' in regJson, false);
+    assert.equal('token' in regJson, false);
 
-    // Duplicate email rejected
+    // 3. Login blocked until email verified (403)
+    const unverifiedLogin = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'yaswanth@example.com',
+        password: 'CompassVault#92',
+      }),
+    });
+    assert.equal(unverifiedLogin.status, 403);
+
+    // 4. Verify email OTP with wrong code rejected (400), then valid code succeeds with HttpOnly cookies
+    const badVerify = await fetch(`${baseUrl}/api/v1/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'yaswanth@example.com', code: '000000' }),
+    });
+    assert.equal(badVerify.status, 400);
+
+    const verifyCode = extractLastCodeFromOutbox(tmpDir);
+    const verifyRes = await fetch(`${baseUrl}/api/v1/auth/verify-email`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'yaswanth@example.com', code: verifyCode }),
+    });
+    assert.equal(verifyRes.status, 200);
+    const verifyCookies = parseSetCookieHeader(verifyRes.headers);
+    assert.ok(verifyCookies.au_compass_session, 'HttpOnly session cookie must be set');
+    assert.ok(verifyCookies.au_compass_csrf, 'CSRF cookie must be set');
+    const setCookieLines = verifyRes.headers.getSetCookie();
+    assert.ok(
+      setCookieLines.some((line) => line.startsWith('au_compass_session=') && line.includes('HttpOnly')),
+      'Session cookie must include HttpOnly flag',
+    );
+
+    // Verify raw session token is NOT stored plaintext on disk
+    const storedJson = fs.readFileSync(path.join(tmpDir, 'auth_users.json'), 'utf8');
+    assert.equal(storedJson.includes(verifyCookies.au_compass_session), false);
+
+    // Duplicate email rejected (409)
     const dupRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         full_name: 'Yaswanth Kumar',
         email: 'yaswanth@example.com',
-        password: 'Compass@2026',
+        password: 'CompassVault#92',
       }),
     });
     assert.equal(dupRes.status, 409);
 
-    // Verify /auth/me
+    // 5. /auth/me works with cookie; /logout without CSRF rejected (403); with CSRF succeeds (200)
+    const cookieHeader = `au_compass_session=${encodeURIComponent(verifyCookies.au_compass_session)}; au_compass_csrf=${encodeURIComponent(verifyCookies.au_compass_csrf)}`;
     const meRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
-      headers: { Authorization: `Bearer ${regJson.token}` },
+      headers: { Cookie: cookieHeader },
     });
     assert.equal(meRes.status, 200);
+    const meJson = (await meRes.json()) as { user: { id: string; email_verified: boolean } };
+    assert.ok(meJson.user.id.startsWith('usr_'));
+    assert.equal(meJson.user.email_verified, true);
 
-    // Forgot password -> 6-digit reset code -> reset password
+    const csrfBlockedLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(csrfBlockedLogout.status, 403);
+
+    const validLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        'X-CSRF-Token': verifyCookies.au_compass_csrf,
+      },
+    });
+    assert.equal(validLogout.status, 200);
+    const afterLogoutMe = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(afterLogoutMe.status, 401);
+
+    // 6. Forgot password returns neutral 200 for unknown email (anti-enumeration) & real email without leaking code
+    const ghostForgot = await fetch(`${baseUrl}/api/v1/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'does-not-exist@example.com' }),
+    });
+    assert.equal(ghostForgot.status, 200);
+
     const forgotRes = await fetch(`${baseUrl}/api/v1/auth/forgot-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: 'yaswanth@example.com' }),
     });
     assert.equal(forgotRes.status, 200);
-    const forgotJson = (await forgotRes.json()) as { demo_reset_code: string };
-    assert.match(forgotJson.demo_reset_code, /^\d{6}$/);
+    const forgotJson = (await forgotRes.json()) as Record<string, unknown>;
+    assert.equal('demo_reset_code' in forgotJson, false);
+
+    const resetCode = extractLastCodeFromOutbox(tmpDir);
+
+    // Reusing old password blocked (422)
+    const reuseRes = await fetch(`${baseUrl}/api/v1/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'yaswanth@example.com',
+        reset_code: resetCode,
+        new_password: 'CompassVault#92',
+      }),
+    });
+    assert.equal(reuseRes.status, 422);
 
     const resetRes = await fetch(`${baseUrl}/api/v1/auth/reset-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         email: 'yaswanth@example.com',
-        reset_code: forgotJson.demo_reset_code,
-        new_password: 'NewCompass@2027',
+        reset_code: resetCode,
+        new_password: 'VaultRotated#99',
       }),
     });
     assert.equal(resetRes.status, 200);
 
-    // Old password fails, new password succeeds
-    const oldLogin = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    // 7. Account lockout after 5 wrong logins (429)
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const failRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'yaswanth@example.com', password: 'WrongPassword#1' }),
+      });
+      assert.equal(failRes.status, 401);
+    }
+    const fifthFail = await fetch(`${baseUrl}/api/v1/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'yaswanth@example.com', password: 'Compass@2026' }),
+      body: JSON.stringify({ email: 'yaswanth@example.com', password: 'WrongPassword#1' }),
     });
-    assert.equal(oldLogin.status, 401);
+    assert.equal(fifthFail.status, 429);
 
-    const newLogin = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    // Even right password is blocked during lock
+    const lockedLogin = await fetch(`${baseUrl}/api/v1/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'yaswanth@example.com', password: 'NewCompass@2027' }),
+      body: JSON.stringify({ email: 'yaswanth@example.com', password: 'VaultRotated#99' }),
     });
-    assert.equal(newLogin.status, 200);
-    const newLoginJson = (await newLogin.json()) as { token: string };
-
-    // Logout revokes token
-    const outRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${newLoginJson.token}` },
-    });
-    assert.equal(outRes.status, 200);
-    const afterLogout = await fetch(`${baseUrl}/api/v1/auth/me`, {
-      headers: { Authorization: `Bearer ${newLoginJson.token}` },
-    });
-    assert.equal(afterLogout.status, 401);
+    assert.equal(lockedLogin.status, 429);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(tmpDir, { recursive: true, force: true });
