@@ -279,6 +279,19 @@
   border-color: var(--action-primary);
 }
 
+.navbar__profile--signed-in {
+  background-color: var(--action-primary);
+  border-color: rgba(16, 31, 53, 0.25);
+  color: var(--text-inverse);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.navbar__profile--signed-in:hover {
+  background-color: #00857a;
+}
+
 @media (max-width: 1024px) {
   .navbar__sidebar-toggle {
     display: inline-flex;

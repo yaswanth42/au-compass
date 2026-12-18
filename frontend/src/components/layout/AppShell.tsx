@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import type { UserProfile } from '../../services/authService';
 import type { Conversation, SupportedLanguage } from '../../types/conversation';
 import { Navbar } from './Navbar';
 import { Sidebar } from './Sidebar';
@@ -13,6 +14,8 @@ export interface AppShellProps {
   onNewChat: () => void;
   onClearSamples: () => void;
   onRestoreSamples: () => void;
+  currentUser: UserProfile | null;
+  onOpenProfile: () => void;
   children: ReactNode;
 }
 
@@ -26,6 +29,8 @@ export function AppShell({
   onNewChat,
   onClearSamples,
   onRestoreSamples,
+  currentUser,
+  onOpenProfile,
   children,
 }: AppShellProps) {
   const [desktopCollapsed, setDesktopCollapsed] = useState<boolean>(false);
@@ -54,6 +59,8 @@ export function AppShell({
               selectedLanguage={selectedLanguage}
               onSelectLanguage={onSelectLanguage}
               onOpenMobileSidebar={() => setMobileOpen(true)}
+              currentUser={currentUser}
+              onOpenProfile={onOpenProfile}
             />
           </div>
 

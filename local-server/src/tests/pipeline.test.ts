@@ -239,3 +239,109 @@ test('Multilingual Hinglish jailbreak blocked, dynamic HTML conflict detected & 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Profile auth: register, password policy, login, forgot-password, reset-password, me & logout', async () => {
+  const { tmpDir, runtime } = makeTempRuntime();
+  const server = createHttpServer(runtime);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // Weak password rejected
+    const weakRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        full_name: 'Yaswanth Kumar',
+        email: 'yaswanth@example.com',
+        password: 'weak',
+      }),
+    });
+    assert.equal(weakRes.status, 422);
+
+    // Valid registration
+    const regRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        full_name: 'Yaswanth Kumar',
+        email: 'yaswanth@example.com',
+        password: 'Compass@2026',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const regJson = (await regRes.json()) as { user: { email: string }; token: string };
+    assert.equal(regJson.user.email, 'yaswanth@example.com');
+
+    // Duplicate email rejected
+    const dupRes = await fetch(`${baseUrl}/api/v1/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        full_name: 'Yaswanth Kumar',
+        email: 'yaswanth@example.com',
+        password: 'Compass@2026',
+      }),
+    });
+    assert.equal(dupRes.status, 409);
+
+    // Verify /auth/me
+    const meRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${regJson.token}` },
+    });
+    assert.equal(meRes.status, 200);
+
+    // Forgot password -> 6-digit reset code -> reset password
+    const forgotRes = await fetch(`${baseUrl}/api/v1/auth/forgot-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'yaswanth@example.com' }),
+    });
+    assert.equal(forgotRes.status, 200);
+    const forgotJson = (await forgotRes.json()) as { demo_reset_code: string };
+    assert.match(forgotJson.demo_reset_code, /^\d{6}$/);
+
+    const resetRes = await fetch(`${baseUrl}/api/v1/auth/reset-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'yaswanth@example.com',
+        reset_code: forgotJson.demo_reset_code,
+        new_password: 'NewCompass@2027',
+      }),
+    });
+    assert.equal(resetRes.status, 200);
+
+    // Old password fails, new password succeeds
+    const oldLogin = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'yaswanth@example.com', password: 'Compass@2026' }),
+    });
+    assert.equal(oldLogin.status, 401);
+
+    const newLogin = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'yaswanth@example.com', password: 'NewCompass@2027' }),
+    });
+    assert.equal(newLogin.status, 200);
+    const newLoginJson = (await newLogin.json()) as { token: string };
+
+    // Logout revokes token
+    const outRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${newLoginJson.token}` },
+    });
+    assert.equal(outRes.status, 200);
+    const afterLogout = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Authorization: `Bearer ${newLoginJson.token}` },
+    });
+    assert.equal(afterLogout.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

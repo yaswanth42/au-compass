@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { URL } from 'node:url';
+import { AuthError, LocalAuthService } from './auth.js';
 import { loadConfig, type LocalServerConfig } from './config.js';
 import { LocalCompassOrchestrator } from './orchestrator.js';
 import { TRUSTED_SOURCE_DIRECTORY } from './seedKnowledge.js';
@@ -12,6 +13,7 @@ import type { ChatRequest } from './types.js';
 export interface AppRuntime {
   config: LocalServerConfig;
   store: LocalKnowledgeAndSessionStore;
+  auth: LocalAuthService;
   metrics: MetricsCollector;
   orchestrator: LocalCompassOrchestrator;
   activeConfigVersion: string;
@@ -25,11 +27,13 @@ export function createRuntime(overrides: Partial<LocalServerConfig> = {}): AppRu
     config.sessionTtlSeconds,
     config.crawlIntervalHours,
   );
+  const auth = new LocalAuthService(config.dataDir);
   const metrics = new MetricsCollector();
   const orchestrator = new LocalCompassOrchestrator(config, store, metrics);
   return {
     config,
     store,
+    auth,
     metrics,
     orchestrator,
     activeConfigVersion: config.configVersion,
@@ -46,9 +50,16 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
     'Content-Type': 'application/json; charset=utf-8',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Token',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Token, Authorization',
   });
   res.end(body);
+}
+
+function extractBearerToken(req: http.IncomingMessage): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || typeof authHeader !== 'string') return undefined;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  return match ? match[1].trim() : undefined;
 }
 
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -67,7 +78,7 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Token',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Admin-Token, Authorization',
       });
       res.end();
       return;
@@ -215,8 +226,70 @@ export function createHttpServer(runtime: AppRuntime): http.Server {
         return;
       }
 
+      // Profile Authentication Routes (Register / Login / Forgot & Reset Password / Session)
+      if (req.method === 'POST' && pathname === `${prefix}/auth/register`) {
+        const body = await readJsonBody(req);
+        const result = runtime.auth.register({
+          full_name: String(body.full_name ?? ''),
+          email: String(body.email ?? ''),
+          password: String(body.password ?? ''),
+        });
+        sendJson(res, 201, result);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === `${prefix}/auth/login`) {
+        const body = await readJsonBody(req);
+        const result = runtime.auth.login({
+          email: String(body.email ?? ''),
+          password: String(body.password ?? ''),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === `${prefix}/auth/forgot-password`) {
+        const body = await readJsonBody(req);
+        const result = runtime.auth.forgotPassword({
+          email: String(body.email ?? ''),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === `${prefix}/auth/reset-password`) {
+        const body = await readJsonBody(req);
+        const result = runtime.auth.resetPassword({
+          email: String(body.email ?? ''),
+          reset_code: String(body.reset_code ?? ''),
+          new_password: String(body.new_password ?? ''),
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === `${prefix}/auth/me`) {
+        const user = runtime.auth.getUserByToken(extractBearerToken(req));
+        if (!user) {
+          sendJson(res, 401, { detail: 'Not authenticated.' });
+          return;
+        }
+        sendJson(res, 200, { user });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === `${prefix}/auth/logout`) {
+        runtime.auth.logout(extractBearerToken(req));
+        sendJson(res, 200, { status: 'logged_out' });
+        return;
+      }
+
       sendJson(res, 404, { detail: `Route not found: ${req.method} ${pathname}` });
     } catch (err) {
+      if (err instanceof AuthError) {
+        sendJson(res, err.statusCode, { detail: err.message });
+        return;
+      }
       if (err instanceof Error && err.message === 'RATE_LIMIT_EXCEEDED') {
         sendJson(res, 429, { detail: 'Rate limit exceeded. Please wait briefly before retrying.' });
         return;

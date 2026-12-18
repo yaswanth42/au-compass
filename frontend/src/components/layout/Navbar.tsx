@@ -7,8 +7,16 @@ import {
   User,
 } from 'lucide-react';
 import compassEmblem from '../../assets/compass-emblem.svg';
+import type { UserProfile } from '../../services/authService';
 import type { SupportedLanguage } from '../../types/conversation';
 import './Navbar.css';
+
+function getProfileInitials(fullName: string): string {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'AU';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
 
 interface LanguageOption {
   code: SupportedLanguage;
@@ -26,12 +34,16 @@ export interface NavbarProps {
   selectedLanguage: SupportedLanguage;
   onSelectLanguage: (lang: SupportedLanguage) => void;
   onOpenMobileSidebar: () => void;
+  currentUser: UserProfile | null;
+  onOpenProfile: () => void;
 }
 
 export function Navbar({
   selectedLanguage,
   onSelectLanguage,
   onOpenMobileSidebar,
+  currentUser,
+  onOpenProfile,
 }: NavbarProps) {
   const [langOpen, setLangOpen] = useState<boolean>(false);
   const utilitiesRef = useRef<HTMLDivElement>(null);
@@ -163,11 +175,16 @@ export function Navbar({
 
         <button
           type="button"
-          className="navbar__profile"
-          aria-label="Customer profile"
-          title="AU Compass Public Assistant"
+          className={`navbar__profile${currentUser ? ' navbar__profile--signed-in' : ''}`}
+          onClick={onOpenProfile}
+          aria-label={currentUser ? `Workspace profile (${currentUser.full_name})` : 'Sign in or create account'}
+          title={currentUser ? `Signed in as ${currentUser.full_name}` : 'Sign in / Create workspace account'}
         >
-          <User size={16} strokeWidth={2} aria-hidden="true" />
+          {currentUser ? (
+            <span aria-hidden="true">{getProfileInitials(currentUser.full_name)}</span>
+          ) : (
+            <User size={16} strokeWidth={2} aria-hidden="true" />
+          )}
         </button>
       </div>
     </header>
