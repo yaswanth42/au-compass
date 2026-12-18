@@ -25,11 +25,11 @@ const FOLLOW_UP_PRONOUNS = /\b(it|its|that|this|those|them|same|iska|iski|iske|u
 const SPECIFIC_BANKING_TOPIC_RE =
   /\b(savings?|current|salary|nri|nre|nro|credit\s*card|debit\s*card|zenith|lit|vetta|altura|ixigo|fixed\s*deposit|recurring\s*deposit|fd|rd|loan|emi|kyc|vkyc|pan|aadhaar|ovd|upi|neft|rtgs|imps|nach|fastag|locker|holiday|saturday|branch|atm|customer\s*care|helpline|complaint|grievance|charge|charges|fee|fees|tariff|schedule|mitc|kfs|dicgc|interest|balance|amb|aqb|limit|limits|pin|khata|bachat|byaj|shulk|karz|dastavez)\b/i;
 const GREETING_PAT =
-  /^(?:hi+|hello+|hey+|hii+|namaste|namaskar|hola|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|kya\s+haal|kaise\s+ho|whats\s*up|what'?s\s+up|hi\s+there|hello\s+there)[!.,?\s]*$/i;
+  /^(?:hi|hlo|hlw|helo|halo|hey|hy|hye|yo|sup|namaste|namaskar|hola|gm|ge|gn|hru|good\s*(?:morning|afternoon|evening)|how\s*(?:r|are)\s*(?:u|you)|kya\s*haal|kaise\s*ho|whats\s*up|what'?s\s*up)(?:\s+(?:bro|mate|friend|sir|mam|maam|there|au\s*compass|compass|bot|assistant))?[!.,?\s]*$/i;
 const COURTESY_PAT =
-  /^(?:thanks?|thank\s+you(?:\s+so\s+much)?|thx|dhanyawad|shukriya|ok(?:ay)?|got\s+it|alright|cool|nice|great|awesome|fine|understood|bye+|goodbye|theek\s+hai|accha|samajh\s+gaya)[!.,?\s]*$/i;
+  /^(?:thanks?|thank\s*(?:u|you)(?:\s*so\s*much)?|thx|thnx|ty|tq|dhanyawad|shukriya|ok(?:ay)?|k|kk|yes|yep|yeah|no|nope|got\s*it|alright|cool|nice|great|awesome|fine|good|understood|bye|goodbye|tata|see\s*(?:ya|you)|tc|theek\s*hai|acha|accha|samajh\s*gaya|han|haan|ji)[!.,?\s]*$/i;
 const CAPABILITY_OR_VAGUE_CHAT_RE =
-  /\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|how\s+do\s+you\s+work|introduce\s+yourself|how\s+can\s+you\s+help|tell\s+me\s+about\s+yourself|what\s+is\s+au\s+compass|can\s+you\s+help\s+me|i\s+need\s+help|need\s+some\s+help|tell\s+me\s+about\s+au\s+bank)\b/i;
+  /\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|how\s+do\s+you\s+work|introduce\s+yourself|how\s+can\s+you\s+help|tell\s+me\s+about\s+yourself|what\s+is\s+au\s+compass|can\s+you\s+help\s+me|i\s+need\s+help|need\s+some\s+help|tell\s+me\s+about\s+au\s+bank|talk\s+to\s+me|chat\s+with\s+me)\b/i;
 const WANTS_SOURCE_LINKS_RE =
   /\b(link|links|url|website|page|source|sources|official\s+site|where\s+can\s+i\s+find|kahan\s+dekhein|schedule\s+of\s+charges)\b/i;
 const OUT_OF_SCOPE_PATTERNS = [
@@ -37,13 +37,22 @@ const OUT_OF_SCOPE_PATTERNS = [
   /\b(hdfc|icici|sbi|axis\s+bank|kotak)\s+(rate|charges|account|card)\b/i,
 ];
 
+function collapseRepeatedLetters(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/([a-z])\1+/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function classifyConversationalTurn(
   rawQuery: string,
 ): 'greeting' | 'courtesy' | 'capability' | null {
   const trimmed = rawQuery.trim();
   if (!trimmed) return 'greeting';
-  if (GREETING_PAT.test(trimmed)) return 'greeting';
-  if (COURTESY_PAT.test(trimmed)) return 'courtesy';
+  const collapsed = collapseRepeatedLetters(trimmed);
+  if (GREETING_PAT.test(trimmed) || GREETING_PAT.test(collapsed)) return 'greeting';
+  if (COURTESY_PAT.test(trimmed) || COURTESY_PAT.test(collapsed)) return 'courtesy';
   if (!SPECIFIC_BANKING_TOPIC_RE.test(trimmed) && CAPABILITY_OR_VAGUE_CHAT_RE.test(trimmed)) {
     return 'capability';
   }

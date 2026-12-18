@@ -149,22 +149,33 @@ const SPECIFIC_TOPIC_RE =
   /\b(savings?|current|salary|nri|nre|nro|credit\s*card|debit\s*card|zenith|lit|vetta|altura|ixigo|fixed\s*deposit|recurring\s*deposit|fd|rd|loan|emi|kyc|vkyc|pan|aadhaar|ovd|upi|neft|rtgs|imps|nach|fastag|locker|holiday|saturday|branch|atm|customer\s*care|helpline|complaint|grievance|charge|charges|fee|fees|tariff|schedule|mitc|kfs|dicgc|interest|balance|amb|aqb|limit|limits|pin)\b/i;
 
 const GREETING_PAT =
-  /^(?:hi+|hello+|hey+|hii+|namaste|namaskar|hola|good\s+(?:morning|afternoon|evening)|how\s+are\s+you|hi\s+there|hello\s+there)[!.,?\s]*$/i;
+  /^(?:hi|hlo|hlw|helo|halo|hey|hy|hye|yo|sup|namaste|namaskar|hola|gm|ge|gn|hru|good\s*(?:morning|afternoon|evening)|how\s*(?:r|are)\s*(?:u|you)|hi\s*there|hello\s*there)(?:\s+(?:bro|mate|friend|sir|mam|maam|there|au\s*compass|compass|bot|assistant))?[!.,?\s]*$/i;
 const COURTESY_PAT =
-  /^(?:thanks?|thank\s+you(?:\s+so\s+much)?|thx|dhanyawad|shukriya|ok(?:ay)?|got\s+it|alright|cool|nice|great|awesome|fine|understood|bye+|goodbye)[!.,?\s]*$/i;
+  /^(?:thanks?|thank\s*(?:u|you)(?:\s*so\s*much)?|thx|thnx|ty|tq|dhanyawad|shukriya|ok(?:ay)?|k|kk|yes|yep|yeah|no|nope|got\s*it|alright|cool|nice|great|awesome|fine|good|understood|bye|goodbye|tata)[!.,?\s]*$/i;
 const CAPABILITY_PAT =
   /\b(who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|how\s+do\s+you\s+work|can\s+you\s+help\s+me|i\s+need\s+help|tell\s+me\s+about\s+au\s+bank|tell\s+me\s+about\s+yourself)\b/i;
+
+function collapseRepeatedLetters(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/([a-z])\1+/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 function resolveChallengeScenarioFallback(
   query: string,
 ): AssistantResponsePayload | null {
   const trimmed = query.trim();
+  const collapsed = collapseRepeatedLetters(trimmed);
   if (
     GREETING_PAT.test(trimmed) ||
+    GREETING_PAT.test(collapsed) ||
     COURTESY_PAT.test(trimmed) ||
+    COURTESY_PAT.test(collapsed) ||
     (!SPECIFIC_TOPIC_RE.test(trimmed) && CAPABILITY_PAT.test(trimmed))
   ) {
-    const isThanks = COURTESY_PAT.test(trimmed);
+    const isThanks = COURTESY_PAT.test(trimmed) || COURTESY_PAT.test(collapsed);
     return {
       category: 'Welcome & Assistance',
       verificationLabel: 'AU Compass Chat',

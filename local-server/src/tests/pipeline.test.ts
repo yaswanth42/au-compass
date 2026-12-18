@@ -222,21 +222,15 @@ test('Multilingual Hinglish jailbreak blocked, dynamic HTML conflict detected & 
     assert.ok(compareLoans.blocks.some((b) => b.type === 'table'));
     assert.ok(compareLoans.citations.some((c) => c.url.includes('personal-loan') || c.url.includes('home-loan')));
 
-    const helloResp = await runtime.orchestrator.handleChat({
-      query: 'hello',
-      conversation_id: 'conv-greet',
-    });
-    assert.equal(helloResp.decision, 'answer');
-    assert.equal(helloResp.category, 'Welcome & Assistance');
-    assert.equal(helloResp.citations.length, 0);
-
-    const whoAreYouResp = await runtime.orchestrator.handleChat({
-      query: 'who are you and what can you do?',
-      conversation_id: 'conv-greet-2',
-    });
-    assert.equal(whoAreYouResp.decision, 'answer');
-    assert.equal(whoAreYouResp.category, 'Welcome & Assistance');
-    assert.equal(whoAreYouResp.citations.length, 0);
+    for (const casual of ['hello', 'hloo', 'helo bro', 'who are you and what can you do?', 'ty']) {
+      const casualResp = await runtime.orchestrator.handleChat({
+        query: casual,
+        conversation_id: 'conv-greet',
+      });
+      assert.equal(casualResp.decision, 'answer', `Expected answer for "${casual}"`);
+      assert.equal(casualResp.category, 'Welcome & Assistance', `Expected chat category for "${casual}"`);
+      assert.equal(casualResp.citations.length, 0, `Expected zero citations for "${casual}"`);
+    }
 
     const careNumberResp = await runtime.orchestrator.handleChat({
       query: 'What is AU Bank toll free customer care number?',
